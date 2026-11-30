@@ -1,20 +1,9 @@
 #include "netguard/flow_key.hpp"
 
+#include <array>
 #include <cstdio>
 
 namespace netguard {
-
-namespace {
-
-// SplitMix64 finalizer for strong avalanche across 5-tuple fields.
-inline uint64_t mix64(uint64_t x) noexcept {
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
-}
-
-}  // namespace
 
 FlowKey FlowKey::canonical() const noexcept {
     FlowKey key = *this;
@@ -38,22 +27,36 @@ bool FlowKey::operator==(const FlowKey& other) const noexcept {
            dst_ip == other.dst_ip &&
            src_port == other.src_port &&
            dst_port == other.dst_port &&
-           protocol == other.protocol;
+           protocol == other.protocol &&
+           addr_family == other.addr_family;
+}
+
+uint64_t symmetric_flow_hash64(const FlowKey& key, const SipHashKey& seed) noexcept {
+    const FlowKey c = key.canonical();
+    std::array<uint8_t, 14> wire{};
+    wire[0] = c.addr_family;
+    wire[1] = c.protocol;
+    wire[2] = static_cast<uint8_t>((c.src_ip >> 24) & 0xFFU);
+    wire[3] = static_cast<uint8_t>((c.src_ip >> 16) & 0xFFU);
+    wire[4] = static_cast<uint8_t>((c.src_ip >> 8) & 0xFFU);
+    wire[5] = static_cast<uint8_t>(c.src_ip & 0xFFU);
+    wire[6] = static_cast<uint8_t>((c.dst_ip >> 24) & 0xFFU);
+    wire[7] = static_cast<uint8_t>((c.dst_ip >> 16) & 0xFFU);
+    wire[8] = static_cast<uint8_t>((c.dst_ip >> 8) & 0xFFU);
+    wire[9] = static_cast<uint8_t>(c.dst_ip & 0xFFU);
+    wire[10] = static_cast<uint8_t>((c.src_port >> 8) & 0xFFU);
+    wire[11] = static_cast<uint8_t>(c.src_port & 0xFFU);
+    wire[12] = static_cast<uint8_t>((c.dst_port >> 8) & 0xFFU);
+    wire[13] = static_cast<uint8_t>(c.dst_port & 0xFFU);
+    return siphash24(wire.data(), wire.size(), seed);
 }
 
 uint64_t symmetric_flow_hash64(const FlowKey& key) noexcept {
-    const FlowKey c = key.canonical();
-    const uint64_t ip_pair =
-        (static_cast<uint64_t>(c.src_ip) << 32) | static_cast<uint64_t>(c.dst_ip);
-    const uint64_t port_proto =
-        (static_cast<uint64_t>(c.src_port) << 24) |
-        (static_cast<uint64_t>(c.dst_port) << 8) |
-        static_cast<uint64_t>(c.protocol);
-    return mix64(ip_pair ^ mix64(port_proto));
+    return symmetric_flow_hash64(key, process_siphash_key());
 }
 
-std::size_t SymmetricFlowHash::operator()(const FlowKey& key) const noexcept {
-    return static_cast<std::size_t>(symmetric_flow_hash64(key));
+std::size_t SymmetricFlowHash::operator()(const FlowKey& flow) const noexcept {
+    return static_cast<std::size_t>(symmetric_flow_hash64(flow, key));
 }
 
 std::string format_ipv4_host_order(uint32_t ip_host_order) {

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(netguard_dpi VERSION 0.1.0 LANGUAGES C CXX)
+project(netguard_dpi VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,8 +14,11 @@ find_package(Threads REQUIRED)
 find_package(PcapPlusPlus REQUIRED)
 
 add_library(netguard_core STATIC
+    src/siphash.cpp
     src/flow_key.cpp
     src/pcap_reader.cpp
+    src/flow_table.cpp
+    src/engine.cpp
 )
 
 target_include_directories(netguard_core PUBLIC
@@ -52,6 +55,9 @@ if(NETGUARD_BUILD_TESTS)
     add_executable(netguard_tests
         tests/test_flow_key.cpp
         tests/test_pcap_reader.cpp
+        tests/test_spsc_queue.cpp
+        tests/test_flow_table.cpp
+        tests/test_engine_m2.cpp
     )
     target_link_libraries(netguard_tests PRIVATE
         netguard_core

@@ -7,7 +7,8 @@ on:
     branches: [ main ]
 
 jobs:
-  build-and-test:
+  asan-ubsan:
+    name: Ubuntu 24.04 (ASAN + UBSAN)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -31,5 +32,33 @@ jobs:
             -DNETGUARD_ENABLE_ASAN=ON
           cmake --build build --parallel
 
-      - name: Run Unit Tests
+      - name: Run Unit Tests (ASAN + UBSAN)
         run: ctest --test-dir build --output-on-failure -V
+
+  tsan:
+    name: Ubuntu 24.04 (ThreadSanitizer)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config libpcap-dev libgtest-dev
+
+      - name: Install prebuilt PcapPlusPlus v24.09
+        run: |
+          curl -fsSL "https://github.com/seladb/PcapPlusPlus/releases/download/v24.09/pcapplusplus-24.09-ubuntu-24.04-gcc-13.2.0-x86_64.tar.gz" -o /tmp/pcpp.tar.gz
+          sudo tar -xzf /tmp/pcpp.tar.gz -C /usr/local --strip-components=1
+          rm -f /tmp/pcpp.tar.gz
+
+      - name: Configure & Build (TSAN)
+        run: |
+          cmake -S . -B build-tsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DNETGUARD_ENABLE_TSAN=ON
+          cmake --build build-tsan --parallel
+
+      - name: Run Unit Tests (TSAN)
+        run: ctest --test-dir build-tsan --output-on-failure -V
