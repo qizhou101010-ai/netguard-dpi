@@ -1,0 +1,28 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    ninja-build \
+    pkg-config \
+    git \
+    ca-certificates \
+    curl \
+    libpcap-dev \
+    libgtest-dev \
+    gdb \
+    valgrind \
+    tcpreplay \
+    python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install official prebuilt PcapPlusPlus v24.09 for Ubuntu 24.04 (x86_64)
+ARG PCPP_TARBALL=pcapplusplus-24.09-ubuntu-24.04-gcc-13.2.0-x86_64.tar.gz
+RUN curl -fsSL "https://github.com/seladb/PcapPlusPlus/releases/download/v24.09/${PCPP_TARBALL}" -o /tmp/pcpp.tar.gz \
+    && tar -xzf /tmp/pcpp.tar.gz -C /usr/local --strip-components=1 \
+    && rm -f /tmp/pcpp.tar.gz
+
+WORKDIR /workspace
+CMD ["/bin/bash"]
