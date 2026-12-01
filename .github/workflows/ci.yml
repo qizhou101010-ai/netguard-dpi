@@ -66,6 +66,7 @@ jobs:
           ./build/netguard_dpi \
             --pcap /tmp/ci_synth.pcap \
             --workers 4 \
+            --slots 4096 \
             --dns-allowlist configs/dns_allowlist.example.txt \
             --syn-trusted-net configs/syn_trusted_net.example.txt \
             --alert-jsonl /tmp/ci_alerts.jsonl \

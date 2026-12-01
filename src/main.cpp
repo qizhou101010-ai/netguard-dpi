@@ -233,11 +233,18 @@ int main(int argc, char** argv) {
         const auto end = std::chrono::steady_clock::now();
 
         const double elapsed_sec = std::chrono::duration<double>(end - start).count();
-        const double pps =
+        const double read_pps =
             elapsed_sec > 0.0 ? static_cast<double>(summary.total_read_packets) / elapsed_sec : 0.0;
-        const double gbps =
+        const double engine_pps =
+            elapsed_sec > 0.0 ? static_cast<double>(summary.total_processed) / elapsed_sec : 0.0;
+        const double engine_gbps =
             elapsed_sec > 0.0
-                ? (static_cast<double>(summary.total_wire_bytes) * 8.0) / (elapsed_sec * 1e9)
+                ? (static_cast<double>(summary.total_processed_wire_bytes) * 8.0) / (elapsed_sec * 1e9)
+                : 0.0;
+        const double drop_rate_pct =
+            summary.total_read_packets > 0
+                ? (100.0 * static_cast<double>(summary.total_dropped) /
+                   static_cast<double>(summary.total_read_packets))
                 : 0.0;
 
         uint64_t total_ndpi_tls = 0;
@@ -295,7 +302,8 @@ int main(int argc, char** argv) {
                   << " p99=" << summary.latency_p99_us
                   << " max=" << summary.latency_max_us << "\n"
                   << "Elapsed (ms):      " << elapsed_sec * 1000.0
-                  << " (" << pps << " pps | " << gbps << " Gbps)\n";
+                  << " (engine=" << engine_pps << " pps | " << engine_gbps << " Gbps"
+                  << " | read=" << read_pps << " pps | drop=" << drop_rate_pct << "%)\n";
 
         for (const auto& w : summary.workers) {
             std::cout << "  [Worker " << w.worker_id << "] proc=" << w.processed_packets
@@ -329,11 +337,14 @@ int main(int argc, char** argv) {
                 << "  \"total_wire_bytes\": " << summary.total_wire_bytes << ",\n"
                 << "  \"total_dispatched\": " << summary.total_dispatched << ",\n"
                 << "  \"total_processed\": " << summary.total_processed << ",\n"
+                << "  \"total_processed_wire_bytes\": " << summary.total_processed_wire_bytes << ",\n"
                 << "  \"total_dropped\": " << summary.total_dropped << ",\n"
+                << "  \"drop_rate_pct\": " << drop_rate_pct << ",\n"
                 << "  \"truncated_packets\": " << summary.truncated_packets << ",\n"
                 << "  \"elapsed_ms\": " << (elapsed_sec * 1000.0) << ",\n"
-                << "  \"engine_pps\": " << pps << ",\n"
-                << "  \"engine_gbps\": " << gbps << ",\n"
+                << "  \"read_pps\": " << read_pps << ",\n"
+                << "  \"engine_pps\": " << engine_pps << ",\n"
+                << "  \"engine_gbps\": " << engine_gbps << ",\n"
                 << "  \"latency_samples\": " << summary.latency_samples << ",\n"
                 << "  \"latency_p50_us\": " << summary.latency_p50_us << ",\n"
                 << "  \"latency_p95_us\": " << summary.latency_p95_us << ",\n"

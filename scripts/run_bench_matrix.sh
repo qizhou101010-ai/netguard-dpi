@@ -8,6 +8,7 @@ BIN="${1:-./build-release/netguard_dpi}"
 PCAP="${2:-/tmp/synth_1m.pcap}"
 OUT_DIR="${3:-./bench_results}"
 WORKERS_LIST="${WORKERS_LIST:-1 2 4 8}"
+SLOTS="${SLOTS:-4096}"
 LATENCY_STRIDE="${LATENCY_STRIDE:-16}"
 
 if [[ ! -x "$BIN" ]]; then
@@ -23,7 +24,7 @@ fi
 
 mkdir -p "$OUT_DIR"
 CSV="$OUT_DIR/matrix.csv"
-echo "workers,ndpi,cache,packets,engine_pps,engine_gbps,drop_rate,p50_us,p95_us,p99_us,max_us,max_rss_kb,alerts_drop" > "$CSV"
+echo "workers,ndpi,cache,packets,processed,read_pps,engine_pps,engine_gbps,drop_rate,p50_us,p95_us,p99_us,max_us,max_rss_kb,alerts_drop" > "$CSV"
 
 run_one() {
   local workers="$1"
@@ -51,6 +52,7 @@ run_one() {
   /usr/bin/time -v "$BIN" \
     --pcap "$PCAP" \
     --workers "$workers" \
+    --slots "$SLOTS" \
     --latency-stride "$LATENCY_STRIDE" \
     --summary-json "$sjson" \
     "${extra_flags[@]}" >/dev/null 2>"$tlog"
@@ -65,7 +67,7 @@ sjson, w, ndpi, cache, rss = sys.argv[1:6]
 d = json.load(open(sjson))
 pkts = d["total_read_packets"]
 drop_rate = (d["total_dropped"] / pkts) if pkts else 0.0
-print(f"{w},{ndpi},{cache},{pkts},{d['engine_pps']:.2f},{d['engine_gbps']:.4f},"
+print(f"{w},{ndpi},{cache},{pkts},{d['total_processed']},{d['read_pps']:.2f},{d['engine_pps']:.2f},{d['engine_gbps']:.4f},"
       f"{drop_rate:.6f},{d['latency_p50_us']},{d['latency_p95_us']},{d['latency_p99_us']},"
       f"{d['latency_max_us']},{rss},{d['alerts_dropped_qfull']}")
 PY

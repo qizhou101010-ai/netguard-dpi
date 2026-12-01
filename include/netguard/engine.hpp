@@ -47,6 +47,7 @@ struct EngineConfig {
 struct WorkerSummary {
     std::size_t worker_id = 0;
     uint64_t processed_packets = 0;
+    uint64_t processed_wire_bytes = 0;
     uint64_t dropped_packets = 0;
     uint64_t slots_returned = 0;
     FlowTableStats flow_stats{};
@@ -65,6 +66,7 @@ struct EngineSummary {
     uint64_t truncated_packets = 0;
     uint64_t total_dispatched = 0;
     uint64_t total_processed = 0;
+    uint64_t total_processed_wire_bytes = 0;
     uint64_t total_dropped = 0;
     uint64_t total_dropped_alerts = 0;
 
@@ -131,6 +133,7 @@ private:
         alignas(64) std::atomic<bool> stop_requested{false};
         alignas(64) uint64_t reader_dropped_packets = 0;
         alignas(64) uint64_t worker_processed_packets = 0;
+        uint64_t worker_processed_wire_bytes = 0;
         std::thread thread;
 
         WorkerShard(std::size_t id,

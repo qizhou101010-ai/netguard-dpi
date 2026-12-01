@@ -126,6 +126,7 @@ void DpiEngine::process_slot_in_worker(WorkerShard& shard, const PacketSlot& slo
     }
 
     shard.worker_processed_packets++;
+    shard.worker_processed_wire_bytes += slot.wirelen;
 
     if (sample_lat) {
         const auto t1 = std::chrono::steady_clock::now();
@@ -354,6 +355,7 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
         WorkerSummary ws;
         ws.worker_id = shard->worker_id;
         ws.processed_packets = shard->worker_processed_packets;
+        ws.processed_wire_bytes = shard->worker_processed_wire_bytes;
         ws.dropped_packets = shard->reader_dropped_packets;
         ws.slots_returned = returned;
         ws.flow_stats = shard->flow_table.stats();
@@ -365,6 +367,7 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
 
         merged_hist.merge(shard->latency_hist);
         summary.total_processed += ws.processed_packets;
+        summary.total_processed_wire_bytes += ws.processed_wire_bytes;
         summary.total_dropped_alerts += ws.alert_agg_stats.dropped_alerts_queue_full;
         summary.workers.push_back(ws);
     }
