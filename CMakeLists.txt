@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(netguard_dpi VERSION 0.2.5 LANGUAGES C CXX)
+project(netguard_dpi VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,6 +12,8 @@ option(NETGUARD_BUILD_TESTS "Build GoogleTest unit tests" ON)
 
 find_package(Threads REQUIRED)
 find_package(PcapPlusPlus REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(NDPI REQUIRED IMPORTED_TARGET libndpi)
 
 add_library(netguard_core STATIC
     src/siphash.cpp
@@ -19,6 +21,9 @@ add_library(netguard_core STATIC
     src/packet_parser.cpp
     src/frag_reassembler.cpp
     src/pcap_reader.cpp
+    src/ndpi_wrapper.cpp
+    src/alert_sink.cpp
+    src/anomaly_detector.cpp
     src/flow_table.cpp
     src/engine.cpp
 )
@@ -31,6 +36,7 @@ target_link_libraries(netguard_core PUBLIC
     PcapPlusPlus::Pcap++
     PcapPlusPlus::Packet++
     PcapPlusPlus::Common++
+    PkgConfig::NDPI
     Threads::Threads
 )
 
@@ -61,6 +67,7 @@ if(NETGUARD_BUILD_TESTS)
         tests/test_flow_table.cpp
         tests/test_reassembly_m25.cpp
         tests/test_engine_m2.cpp
+        tests/test_ndpi_and_alerts_m3.cpp
     )
     target_link_libraries(netguard_tests PRIVATE
         netguard_core

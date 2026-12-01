@@ -24,10 +24,25 @@ inline uint32_t extract_slash24_bucket(const FlowKey& flow) noexcept {
     return flow.src_ip & 0xFFFFFF00U;
 }
 
+template <std::size_t N>
+void copy_host_bounded(const char* src, std::array<char, N>& dst) noexcept {
+    if (src == nullptr || src[0] == '\0') {
+        return;
+    }
+    const std::size_t max_copy = N - 1U;
+    std::size_t i = 0;
+    while (i < max_copy && src[i] != '\0') {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
 }  // namespace
 
-FlowTable::FlowTable(const FlowTableConfig& config, SipHashKey sip_key)
+FlowTable::FlowTable(const FlowTableConfig& config, SipHashKey sip_key, NdpiModule* ndpi_module)
     : config_(config),
+      ndpi_module_(ndpi_module),
       embryonic_pool_(config.max_embryonic_flows),
       established_pool_(config.max_established_flows),
       udp_pool_(config.max_udp_flows),
@@ -59,6 +74,10 @@ FlowTable::FlowTable(const FlowTableConfig& config, SipHashKey sip_key)
 }
 
 FlowTable::~FlowTable() {
+    release_all_on_shutdown();
+}
+
+void FlowTable::release_all_on_shutdown() {
     for (std::size_t s = 0; s < kWheelSlots; ++s) {
         FlowEntry* cur = wheel_heads_[s];
         while (cur != nullptr) {
@@ -104,6 +123,7 @@ void FlowTable::return_to_pool(FlowEntry* entry) {
     entry->state = FlowState::Free;
     entry->tracks_embryonic_slash24 = false;
     entry->tracks_udp_slash24 = false;
+    entry->ndpi_flow = nullptr;
     entry->wheel_slot = -1;
     entry->wheel_prev = nullptr;
     entry->wheel_next = nullptr;
@@ -253,7 +273,17 @@ void FlowTable::unlink_and_release(FlowEntry* entry, ReleaseReason reason) {
         stats_.released_on_shutdown++;
     }
 
-    // Future M3 hook: single unified ndpi_free_flow() release point lives right here.
+    // M3 single unified nDPI release point (Grok W1 §1.4 & Muse 3.6):
+    // Timeout, EmbryonicClosed, and Shutdown all converge here — zero leak, zero double-free.
+    if (entry->ndpi_flow != nullptr) {
+        NdpiModule::free_flow(entry->ndpi_flow);
+        entry->ndpi_flow = nullptr;
+        stats_.ndpi_flows_freed++;
+        if (stats_.ndpi_flows_active > 0) {
+            stats_.ndpi_flows_active--;
+        }
+    }
+
     return_to_pool(entry);
 }
 
@@ -264,6 +294,92 @@ bool FlowTable::is_reverse_direction(const PacketSlot& slot, const FlowEntry* en
     }
     return slot.flow.src_ip != entry->initiator_ip ||
            slot.flow.src_port != entry->initiator_port;
+}
+
+void FlowTable::inspect_ndpi(FlowEntry* entry, const PacketSlot& slot) {
+    if (ndpi_module_ == nullptr || entry == nullptr) {
+        return;
+    }
+    if (entry->state != FlowState::Established && entry->state != FlowState::UdpActive) {
+        return;
+    }
+    if (entry->ndpi_classified) {
+        stats_.ndpi_fastpath_skips++;
+        return;
+    }
+    if (slot.payload_len == 0U) {
+        // Pure control / zero-payload ACKs do not allocate nDPI state or consume the 16-packet budget.
+        return;
+    }
+    if (slot.l3_offset >= slot.copy_len) {
+        return;
+    }
+
+    // Grok W1 §1.4: pass exact L3 pointer and remaining L3 length (never Ethernet caplen).
+    const uint16_t avail_l3 = static_cast<uint16_t>(slot.copy_len - slot.l3_offset);
+    const uint16_t l3_len =
+        (slot.l3_total_len > 0U && slot.l3_total_len < avail_l3) ? slot.l3_total_len : avail_l3;
+    const uint16_t min_l3 = (slot.is_ipv6 == 1U) ? 40U : 20U;
+    if (l3_len < min_l3) {
+        return;
+    }
+
+    if (entry->ndpi_flow == nullptr) {
+        entry->ndpi_flow = NdpiModule::alloc_flow();
+        if (entry->ndpi_flow == nullptr) {
+            stats_.ndpi_alloc_failures++;
+            entry->ndpi_classified = true;
+            return;
+        }
+        stats_.ndpi_flows_allocated++;
+        stats_.ndpi_flows_active++;
+    }
+
+    entry->ndpi_packets_fed++;
+    stats_.ndpi_packets_inspected++;
+
+    const bool reached_limit = (entry->ndpi_packets_fed >= config_.ndpi_max_packets_per_flow);
+    const NdpiInspectResult res = ndpi_module_->inspect_packet(
+        entry->ndpi_flow,
+        slot.bytes.data() + slot.l3_offset,
+        l3_len,
+        slot.timestamp_us / 1000ULL,
+        reached_limit);
+
+    if (res.detected) {
+        entry->ndpi_master_proto = res.master_proto;
+        entry->ndpi_app_proto = res.app_proto;
+        if (!entry->ndpi_proto_counted) {
+            entry->ndpi_proto_counted = true;
+            if (res.is_tls_or_quic) {
+                stats_.ndpi_tls_flows++;
+            } else if (res.is_dns) {
+                stats_.ndpi_dns_flows++;
+            } else if (res.is_http) {
+                stats_.ndpi_http_flows++;
+            }
+        }
+    }
+
+    if (res.host_server_name[0] != '\0') {
+        if (res.is_tls_or_quic && entry->sni[0] == '\0') {
+            copy_host_bounded(res.host_server_name.data(), entry->sni);
+            stats_.ndpi_sni_extracted++;
+        } else if (res.is_dns && entry->dns_query[0] == '\0') {
+            copy_host_bounded(res.host_server_name.data(), entry->dns_query);
+        } else if (res.is_http && entry->http_host[0] == '\0') {
+            copy_host_bounded(res.host_server_name.data(), entry->http_host);
+        }
+    }
+
+    // Fast-path cutoff: stop feeding nDPI once extra dissection is finished, nDPI gave up,
+    // or the <=16-packet budget is reached.
+    if ((res.detected && !res.extra_dissection_possible) ||
+        res.failed_with_unknown ||
+        reached_limit) {
+        entry->ndpi_classified = true;
+        stats_.ndpi_flows_classified++;
+    }
 }
 
 uint64_t FlowTable::advance_clock(uint64_t now_us) {
@@ -327,6 +443,10 @@ FlowEntry* FlowTable::promote_embryonic(FlowEntry* old_entry, uint64_t now_us) {
     promoted->packet_count = old_entry->packet_count;
     promoted->byte_count = old_entry->byte_count;
 
+    // Transfer any nDPI state defensively (always nullptr for Embryonic due to lazy alloc).
+    promoted->ndpi_flow = old_entry->ndpi_flow;
+    old_entry->ndpi_flow = nullptr;
+
     // Detach old embryonic entry cleanly and swap map pointer to promoted entry.
     wheel_unlink(old_entry);
     decrement_slash24_counters(old_entry);
@@ -383,6 +503,7 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
 
         if (entry->state == FlowState::UdpActive) {
             wheel_reschedule(entry, now_us + config_.udp_timeout_us);
+            inspect_ndpi(entry, slot);
             return entry;
         }
 
@@ -408,7 +529,11 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
                 slot.tcp_flags.ack == 1U &&
                 is_reverse_direction(slot, entry);
             if (is_reverse_syn_ack) {
-                return promote_embryonic(entry, now_us);
+                FlowEntry* promoted = promote_embryonic(entry, now_us);
+                if (promoted != nullptr && promoted->state == FlowState::Established) {
+                    inspect_ndpi(promoted, slot);
+                }
+                return promoted;
             }
             return entry;
         }
@@ -424,6 +549,7 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
         }
 
         wheel_reschedule(entry, now_us + config_.established_timeout_us);
+        inspect_ndpi(entry, slot);
         return entry;
     }
 
@@ -490,6 +616,7 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
         wheel_link(entry, now_us + config_.established_timeout_us);
         stats_.active_established++;
         stats_.created_established++;
+        inspect_ndpi(entry, slot);
         return entry;
     }
 
@@ -512,6 +639,9 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
 
         entry->canonical_key = canonical;
         entry->state = FlowState::UdpActive;
+        entry->initiator_ip = slot.flow.src_ip;
+        entry->initiator_port = slot.flow.src_port;
+        entry->initiator_ip6 = slot.flow.src_ip6;
         entry->src_slash24 = slash24;
         entry->tracks_udp_slash24 = true;
         entry->created_us = now_us;
@@ -528,6 +658,7 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
         wheel_link(entry, now_us + config_.udp_timeout_us);
         stats_.active_udp++;
         stats_.created_udp++;
+        inspect_ndpi(entry, slot);
         return entry;
     }
 

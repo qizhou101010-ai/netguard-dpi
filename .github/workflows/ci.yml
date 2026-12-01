@@ -17,7 +17,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build pkg-config libpcap-dev libgtest-dev
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config autoconf automake libtool libpcap-dev libgtest-dev
 
       - name: Install prebuilt PcapPlusPlus v24.09
         run: |
@@ -25,7 +25,32 @@ jobs:
           sudo tar -xzf /tmp/pcpp.tar.gz -C /usr/local --strip-components=1
           rm -f /tmp/pcpp.tar.gz
 
+      - name: Cache pinned nDPI 4.14
+        id: cache-ndpi
+        uses: actions/cache@v4
+        with:
+          path: ~/ndpi-4.14
+          key: ndpi-4.14-ubuntu-24.04-v1
+
+      - name: Build and install pinned nDPI 4.14
+        if: steps.cache-ndpi.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://github.com/ntop/nDPI/archive/refs/tags/4.14.tar.gz" -o /tmp/ndpi-4.14.tar.gz
+          tar -xzf /tmp/ndpi-4.14.tar.gz -C /tmp
+          cd /tmp/nDPI-4.14
+          ./autogen.sh --prefix="$HOME/ndpi-4.14" --with-only-libndpi
+          make -j"$(nproc)"
+          make install
+          rm -rf /tmp/nDPI-4.14 /tmp/ndpi-4.14.tar.gz
+
+      - name: Register nDPI shared library path
+        run: |
+          echo "$HOME/ndpi-4.14/lib" | sudo tee /etc/ld.so.conf.d/ndpi.conf
+          sudo ldconfig
+
       - name: Configure & Build (ASAN + UBSAN)
+        env:
+          PKG_CONFIG_PATH: /home/runner/ndpi-4.14/lib/pkgconfig
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -45,7 +70,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build pkg-config libpcap-dev libgtest-dev
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config autoconf automake libtool libpcap-dev libgtest-dev
 
       - name: Install prebuilt PcapPlusPlus v24.09
         run: |
@@ -53,7 +78,32 @@ jobs:
           sudo tar -xzf /tmp/pcpp.tar.gz -C /usr/local --strip-components=1
           rm -f /tmp/pcpp.tar.gz
 
+      - name: Cache pinned nDPI 4.14
+        id: cache-ndpi
+        uses: actions/cache@v4
+        with:
+          path: ~/ndpi-4.14
+          key: ndpi-4.14-ubuntu-24.04-v1
+
+      - name: Build and install pinned nDPI 4.14
+        if: steps.cache-ndpi.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://github.com/ntop/nDPI/archive/refs/tags/4.14.tar.gz" -o /tmp/ndpi-4.14.tar.gz
+          tar -xzf /tmp/ndpi-4.14.tar.gz -C /tmp
+          cd /tmp/nDPI-4.14
+          ./autogen.sh --prefix="$HOME/ndpi-4.14" --with-only-libndpi
+          make -j"$(nproc)"
+          make install
+          rm -rf /tmp/nDPI-4.14 /tmp/ndpi-4.14.tar.gz
+
+      - name: Register nDPI shared library path
+        run: |
+          echo "$HOME/ndpi-4.14/lib" | sudo tee /etc/ld.so.conf.d/ndpi.conf
+          sudo ldconfig
+
       - name: Configure & Build (TSAN)
+        env:
+          PKG_CONFIG_PATH: /home/runner/ndpi-4.14/lib/pkgconfig
         run: |
           cmake -S . -B build-tsan -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \

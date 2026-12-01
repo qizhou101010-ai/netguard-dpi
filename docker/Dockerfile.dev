@@ -7,6 +7,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     ninja-build \
     pkg-config \
+    autoconf \
+    automake \
+    libtool \
     git \
     ca-certificates \
     curl \
@@ -23,6 +26,17 @@ ARG PCPP_TARBALL=pcapplusplus-24.09-ubuntu-24.04-gcc-13.2.0-x86_64.tar.gz
 RUN curl -fsSL "https://github.com/seladb/PcapPlusPlus/releases/download/v24.09/${PCPP_TARBALL}" -o /tmp/pcpp.tar.gz \
     && tar -xzf /tmp/pcpp.tar.gz -C /usr/local --strip-components=1 \
     && rm -f /tmp/pcpp.tar.gz
+
+# Build and install pinned official nDPI release tag 4.14 (LGPLv3, libndpi only)
+ARG NDPI_VERSION=4.14
+RUN curl -fsSL "https://github.com/ntop/nDPI/archive/refs/tags/${NDPI_VERSION}.tar.gz" -o /tmp/ndpi.tar.gz \
+    && tar -xzf /tmp/ndpi.tar.gz -C /tmp \
+    && cd "/tmp/nDPI-${NDPI_VERSION}" \
+    && ./autogen.sh --prefix=/usr/local --with-only-libndpi \
+    && make -j"$(nproc)" \
+    && make install \
+    && ldconfig \
+    && rm -rf "/tmp/nDPI-${NDPI_VERSION}" /tmp/ndpi.tar.gz
 
 WORKDIR /workspace
 CMD ["/bin/bash"]

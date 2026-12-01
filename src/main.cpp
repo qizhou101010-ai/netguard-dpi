@@ -12,10 +12,13 @@ namespace {
 
 void print_usage(const char* argv0) {
     std::cerr << "Usage: " << argv0
-              << " --pcap <path.pcap|path.pcapng> [--workers N] [--slots M] [--sample K]\n"
-              << "  --workers N  Worker threads (power of 2, default 4; runs M2 multi-worker engine)\n"
-              << "  --slots M    PacketSlots per worker pool (power of 2 >= 4, default 512)\n"
-              << "  --sample K   Single-thread diagnostic mode printing first K IPv4 packets\n";
+              << " --pcap <path.pcap|path.pcapng> [options]\n"
+              << "  --workers N          Worker threads (power of 2, default 4)\n"
+              << "  --slots M            PacketSlots per worker pool (power of 2 >= 4, default 512)\n"
+              << "  --alert-jsonl PATH   Write async deduplicated alerts to JSONL file\n"
+              << "  --ndpi-max-pkts K    Max packets fed to nDPI per flow before fast path (default 16)\n"
+              << "  --no-ndpi            Disable per-worker nDPI deep packet inspection\n"
+              << "  --sample K           Single-thread diagnostic mode printing first K IPv4 packets\n";
 }
 
 int run_single_sample_mode(const std::string& pcap_path, uint64_t sample_limit) {
@@ -74,8 +77,11 @@ int run_single_sample_mode(const std::string& pcap_path, uint64_t sample_limit) 
 
 int main(int argc, char** argv) {
     std::string pcap_path;
+    std::string alert_jsonl_path;
     std::size_t num_workers = 4;
     std::size_t slots_per_worker = 512;
+    uint8_t ndpi_max_pkts = 16;
+    bool enable_ndpi = true;
     uint64_t sample_limit = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -86,6 +92,12 @@ int main(int argc, char** argv) {
             num_workers = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
         } else if (arg == "--slots" && i + 1 < argc) {
             slots_per_worker = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
+        } else if (arg == "--alert-jsonl" && i + 1 < argc) {
+            alert_jsonl_path = argv[++i];
+        } else if (arg == "--ndpi-max-pkts" && i + 1 < argc) {
+            ndpi_max_pkts = static_cast<uint8_t>(std::strtoull(argv[++i], nullptr, 10));
+        } else if (arg == "--no-ndpi") {
+            enable_ndpi = false;
         } else if (arg == "--sample" && i + 1 < argc) {
             sample_limit = std::strtoull(argv[++i], nullptr, 10);
         } else if (arg == "-h" || arg == "--help") {
@@ -111,6 +123,9 @@ int main(int argc, char** argv) {
         netguard::EngineConfig cfg;
         cfg.num_workers = num_workers;
         cfg.slots_per_worker = slots_per_worker;
+        cfg.enable_ndpi = enable_ndpi;
+        cfg.flow_config.ndpi_max_packets_per_flow = ndpi_max_pkts;
+        cfg.alert_sink_config.jsonl_path = alert_jsonl_path;
 
         netguard::DpiEngine engine(cfg);
         netguard::EngineSummary summary;
@@ -127,10 +142,30 @@ int main(int argc, char** argv) {
         const double pps =
             elapsed_sec > 0.0 ? static_cast<double>(summary.total_read_packets) / elapsed_sec : 0.0;
 
+        uint64_t total_ndpi_tls = 0;
+        uint64_t total_ndpi_dns = 0;
+        uint64_t total_ndpi_http = 0;
+        uint64_t total_ndpi_sni = 0;
+        uint64_t total_ndpi_fastpath = 0;
+        uint64_t total_raw_alerts = 0;
+        uint64_t total_suppressed_alerts = 0;
+        for (const auto& w : summary.workers) {
+            total_ndpi_tls += w.flow_stats.ndpi_tls_flows;
+            total_ndpi_dns += w.flow_stats.ndpi_dns_flows;
+            total_ndpi_http += w.flow_stats.ndpi_http_flows;
+            total_ndpi_sni += w.flow_stats.ndpi_sni_extracted;
+            total_ndpi_fastpath += w.flow_stats.ndpi_fastpath_skips;
+            total_raw_alerts += w.alert_agg_stats.raw_alerts_seen;
+            total_suppressed_alerts += w.alert_agg_stats.suppressed_alerts;
+        }
+
         std::cout << std::fixed << std::setprecision(2)
-                  << "=== NetGuard-DPI M2.5 Multi-Worker Summary ===\n"
+                  << "=== NetGuard-DPI M3 Multi-Worker Summary ===\n"
                   << "File:              " << pcap_path << "\n"
                   << "Workers / Slots:   " << cfg.num_workers << " / " << cfg.slots_per_worker << "\n"
+                  << "nDPI 4.14:         " << (cfg.enable_ndpi ? "ENABLED" : "DISABLED")
+                  << " (flow_struct_size=" << summary.ndpi_flow_struct_size
+                  << "B, max_pkts=" << static_cast<unsigned>(ndpi_max_pkts) << ")\n"
                   << "Read / Dispatched: " << summary.total_read_packets << " / " << summary.total_dispatched << "\n"
                   << "Processed / Drop:  " << summary.total_processed << " / " << summary.total_dropped << "\n"
                   << "Non-IP / Trunc:    " << summary.non_ip_skipped << " / " << summary.truncated_packets << "\n"
@@ -140,6 +175,18 @@ int main(int argc, char** argv) {
                   << " tiny=" << summary.reassembly_stats.tiny_first_fragment_seen
                   << " cap=" << summary.reassembly_stats.reassembly_cap_exceeded
                   << " exp=" << summary.reassembly_stats.reassembly_timeout_expired << ")\n"
+                  << "nDPI Protocols:    TLS=" << total_ndpi_tls
+                  << " (SNI=" << total_ndpi_sni << ")"
+                  << " DNS=" << total_ndpi_dns
+                  << " HTTP=" << total_ndpi_http
+                  << " fastpath_skips=" << total_ndpi_fastpath << "\n"
+                  << "Alerts Pipeline:   raw=" << total_raw_alerts
+                  << " suppressed=" << total_suppressed_alerts
+                  << " sink_consumed=" << summary.alert_sink_stats.consumed_alerts
+                  << " dropped_qfull=" << summary.total_dropped_alerts
+                  << " (syn=" << summary.alert_sink_stats.syn_flood_alerts
+                  << " dns=" << summary.alert_sink_stats.dns_tunnel_alerts
+                  << " scan=" << summary.alert_sink_stats.port_scan_alerts << ")\n"
                   << "Elapsed (ms):      " << elapsed_sec * 1000.0 << " (" << pps << " pps)\n";
 
         for (const auto& w : summary.workers) {
@@ -149,10 +196,10 @@ int main(int argc, char** argv) {
                       << " est=" << w.flow_stats.active_established
                       << " emb=" << w.flow_stats.active_embryonic
                       << " udp=" << w.flow_stats.active_udp
-                      << " tw=" << w.flow_stats.active_time_wait
-                      << " prom=" << w.flow_stats.promoted_to_established
-                      << " icmp_hit=" << w.flow_stats.icmp_inner_hit
-                      << " icmp_miss=" << w.flow_stats.icmp_inner_miss
+                      << " ndpi_alloc=" << w.flow_stats.ndpi_flows_allocated
+                      << " ndpi_cls=" << w.flow_stats.ndpi_flows_classified
+                      << " alerts_raw=" << w.alert_agg_stats.raw_alerts_seen
+                      << " alerts_drop=" << w.alert_agg_stats.dropped_alerts_queue_full
                       << " clk_reg=" << w.flow_stats.clock_regressions << "\n";
         }
     } catch (const std::exception& ex) {

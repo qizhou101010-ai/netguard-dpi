@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "netguard/flow_key.hpp"
+#include "netguard/ndpi_wrapper.hpp"
 #include "netguard/packet_slot.hpp"
 #include "netguard/siphash.hpp"
 
@@ -56,6 +57,20 @@ struct FlowEntry {
     uint64_t packet_count = 0;
     uint64_t byte_count = 0;
 
+    // M3 nDPI state (Grok W1 §1.4):
+    // - Lazily allocated ONLY for Established TCP / UdpActive payload flows (zero alloc on Embryonic SYN).
+    // - Single unified release point is FlowTable::unlink_and_release() -> NdpiModule::free_flow().
+    // - Extracted SNI / DNS / HTTP Host copied into fixed arrays (zero dangling pointers).
+    ndpi_flow_struct* ndpi_flow = nullptr;
+    uint16_t ndpi_master_proto = 0;
+    uint16_t ndpi_app_proto = 0;
+    uint8_t ndpi_packets_fed = 0;
+    bool ndpi_classified = false;
+    bool ndpi_proto_counted = false;
+    std::array<char, kMaxNdpiHostLen> sni{};
+    std::array<char, 256> dns_query{};
+    std::array<char, kMaxNdpiHostLen> http_host{};
+
     // Intrusive doubly-linked timing-wheel pointers (ascending expire_time_us per slot).
     int32_t wheel_slot = -1;
     FlowEntry* wheel_prev = nullptr;
@@ -79,6 +94,9 @@ struct FlowTableConfig {
 
     // Strict DPI admission: require SYN to create TCP flows (blocks naked-ACK pool exhaustion).
     bool allow_midstream_tcp = false;
+
+    // Grok W1 §1.4: cap nDPI inspection at <= 16 packets per flow before switching to fast path.
+    uint8_t ndpi_max_packets_per_flow = 16;
 };
 
 struct FlowTableStats {
@@ -120,23 +138,37 @@ struct FlowTableStats {
 
     uint64_t clock_regressions = 0;
     uint64_t wheel_nodes_scanned = 0;
+
+    // M3 nDPI lifecycle & fast-path telemetry
+    uint64_t ndpi_flows_allocated = 0;
+    uint64_t ndpi_flows_freed = 0;
+    uint64_t ndpi_flows_active = 0;
+    uint64_t ndpi_alloc_failures = 0;
+    uint64_t ndpi_packets_inspected = 0;
+    uint64_t ndpi_fastpath_skips = 0;
+    uint64_t ndpi_flows_classified = 0;
+    uint64_t ndpi_tls_flows = 0;
+    uint64_t ndpi_dns_flows = 0;
+    uint64_t ndpi_http_flows = 0;
+    uint64_t ndpi_sni_extracted = 0;
 };
 
 // Single-thread-owned sharded flow table (zero shared writes, zero lock-free ABA).
-// Hardened per Grok W1 & A2 reviews:
+// Hardened per Grok W1, A2, and M3 contracts:
 // - Process-seeded SipHash-2-4 map (HashDoS resistant)
 // - Isolated fixed-capacity pools: embryonic / established TCP / UDP / L3 tunnel
 // - Per-/24 caps for both embryonic SYN and UDP (zero-alloc drop paths)
 // - Embryonic promotion requires reverse SYN-ACK; established pool full keeps embryonic intact
 // - ICMP error packets only lookup inner 5-tuple (zero creation); unreassembled frags & non-error ICMP dropped
 // - Injected monotonic clock + ascending-sorted intrusive O(1) early-stop timing wheel + TIME_WAIT
-// - Unified unlink_and_release() exit path (ready for M3 nDPI flow destruction)
+// - Per-worker nDPI 4.14 module with <=16 packet fast path & single unified unlink_and_release() free point
 class FlowTable {
 public:
     static constexpr std::size_t kWheelSlots = 128;
 
     explicit FlowTable(const FlowTableConfig& config = FlowTableConfig{},
-                       SipHashKey sip_key = process_siphash_key());
+                       SipHashKey sip_key = process_siphash_key(),
+                       NdpiModule* ndpi_module = nullptr);
     ~FlowTable();
 
     FlowTable(const FlowTable&) = delete;
@@ -148,6 +180,10 @@ public:
     // Processes a decoded PacketSlot owned by this worker.
     // Returns pointer to active/matched FlowEntry, or nullptr if dropped/released.
     FlowEntry* on_packet(const PacketSlot& slot);
+
+    // Explicitly releases all remaining flows through unlink_and_release(Shutdown).
+    // Safe to call before reading final teardown stats (idempotent with ~FlowTable()).
+    void release_all_on_shutdown();
 
     [[nodiscard]] FlowEntry* find(const FlowKey& key) const;
     [[nodiscard]] const FlowTableStats& stats() const noexcept { return stats_; }
@@ -169,11 +205,14 @@ private:
     void decrement_slash24_counters(FlowEntry* entry);
     void unlink_and_release(FlowEntry* entry, ReleaseReason reason);
     FlowEntry* promote_embryonic(FlowEntry* old_entry, uint64_t now_us);
+    void inspect_ndpi(FlowEntry* entry, const PacketSlot& slot);
+
     [[nodiscard]] static bool is_reverse_direction(const PacketSlot& slot,
                                                    const FlowEntry* entry) noexcept;
 
     FlowTableConfig config_;
     FlowTableStats stats_{};
+    NdpiModule* ndpi_module_ = nullptr;  // Non-owning pointer; worker shard destroys FlowTable BEFORE NdpiModule.
 
     std::vector<FlowEntry> embryonic_pool_;
     std::vector<uint32_t> embryonic_free_;

@@ -32,6 +32,9 @@ DpiEngine::DpiEngine(const EngineConfig& config) : config_(config) {
     if (config_.slots_per_worker < 4 || !is_power_of_two(config_.slots_per_worker)) {
         throw std::invalid_argument("EngineConfig::slots_per_worker must be a power of 2 >= 4");
     }
+    if (config_.alert_queue_capacity < 2 || !is_power_of_two(config_.alert_queue_capacity)) {
+        throw std::invalid_argument("EngineConfig::alert_queue_capacity must be a power of 2 >= 2");
+    }
     worker_mask_ = config_.num_workers - 1;
 }
 
@@ -63,13 +66,50 @@ void DpiEngine::decode_to_slot(const pcpp::RawPacket& raw_packet,
     populate_packet_slot(meta, raw_packet.getRawData(), caplen, out_slot);
 }
 
+void DpiEngine::process_slot_in_worker(WorkerShard& shard, const PacketSlot& slot) {
+    const FlowTableStats& pre = shard.flow_table.stats();
+    const uint64_t syn_drops_before =
+        pre.dropped_embryonic_pool_full + pre.dropped_embryonic_slash24_cap;
+
+    FlowEntry* entry = shard.flow_table.on_packet(slot);
+    const uint64_t now_us = shard.flow_table.current_now_us();
+
+    // Anomaly Rules 1 & 3: TCP SYN-only (SYN Flood + Port Scan), including rejected SYNs.
+    if (slot.l4_proto == static_cast<uint8_t>(L4Protocol::TCP) &&
+        slot.tcp_flags.is_syn_only() &&
+        slot.is_fragment == 0U &&
+        slot.is_icmp_error == 0U) {
+        const FlowTableStats& post = shard.flow_table.stats();
+        const uint64_t syn_drops_after =
+            post.dropped_embryonic_pool_full + post.dropped_embryonic_slash24_cap;
+        const bool dropped_syn = (syn_drops_after > syn_drops_before);
+        shard.anomaly_detector.on_syn_packet(slot, dropped_syn, now_us, shard.alert_aggregator);
+    }
+
+    // Anomaly Rule 2: DNS Tunneling / High-Entropy Subdomain (nDPI-identified or port 53 query).
+    const bool is_dns_by_ndpi =
+        (entry != nullptr &&
+         NdpiModule::is_dns_proto(entry->ndpi_master_proto, entry->ndpi_app_proto));
+    const bool is_dns_by_port =
+        ((slot.l4_proto == static_cast<uint8_t>(L4Protocol::UDP) ||
+          slot.l4_proto == static_cast<uint8_t>(L4Protocol::TCP)) &&
+         (slot.flow.dst_port == 53U || slot.flow.src_port == 53U));
+    if (slot.is_fragment == 0U &&
+        slot.is_icmp_error == 0U &&
+        slot.payload_len >= 12U &&
+        (is_dns_by_ndpi || is_dns_by_port)) {
+        shard.anomaly_detector.on_dns_packet(slot, entry, now_us, shard.alert_aggregator);
+    }
+
+    shard.worker_processed_packets++;
+}
+
 void DpiEngine::worker_loop(WorkerShard& shard) {
     uint32_t slot_idx = 0;
     while (true) {
         if (shard.work_queue.try_pop(slot_idx)) {
             const PacketSlot& slot = shard.slot_pool[slot_idx];
-            shard.flow_table.on_packet(slot);
-            shard.worker_processed_packets++;
+            process_slot_in_worker(shard, slot);
 
             if (config_.artificial_worker_delay_us > 0) {
                 std::this_thread::sleep_for(
@@ -92,24 +132,25 @@ void DpiEngine::worker_loop(WorkerShard& shard) {
             shard.work_queue.empty() &&
             global_ts > shard.flow_table.current_now_us()) {
             shard.flow_table.advance_clock(global_ts);
+            shard.alert_aggregator.flush_expired(shard.flow_table.current_now_us());
         }
 
         if (shard.stop_requested.load(std::memory_order_acquire)) {
             // Drain any final slot pushed just before stop_requested became visible.
             if (shard.work_queue.try_pop(slot_idx)) {
                 const PacketSlot& slot = shard.slot_pool[slot_idx];
-                shard.flow_table.on_packet(slot);
-                shard.worker_processed_packets++;
+                process_slot_in_worker(shard, slot);
                 while (!shard.free_queue.try_push(slot_idx)) {
                     std::this_thread::yield();
                 }
                 continue;
             }
-            // Final clock sync so any flows due by end-of-trace expire deterministically.
+            // Final clock sync + flush remaining periodic alert summaries before exiting.
             const uint64_t final_ts = published_clock_us_.load(std::memory_order_acquire);
             if (final_ts != kUnsetClock && final_ts > shard.flow_table.current_now_us()) {
                 shard.flow_table.advance_clock(final_ts);
             }
+            shard.alert_aggregator.flush_all(shard.flow_table.current_now_us());
             break;
         }
 
@@ -121,6 +162,7 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
                               EngineSummary& summary,
                               std::string& error_out) {
     summary = EngineSummary{};
+    summary.ndpi_flow_struct_size = config_.enable_ndpi ? NdpiModule::flow_struct_size() : 0U;
     published_clock_us_.store(kUnsetClock, std::memory_order_relaxed);
 
     std::unique_ptr<pcpp::IFileReaderDevice> reader(
@@ -136,10 +178,25 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
 
     shards_.clear();
     shards_.reserve(config_.num_workers);
+    std::vector<SpscQueue<AlertEvent>*> alert_queues;
+    alert_queues.reserve(config_.num_workers);
+
     for (std::size_t i = 0; i < config_.num_workers; ++i) {
         shards_.push_back(std::make_unique<WorkerShard>(
-            i, config_.slots_per_worker, config_.flow_config, config_.sip_key));
+            i,
+            config_.slots_per_worker,
+            config_.alert_queue_capacity,
+            config_.enable_ndpi,
+            config_.flow_config,
+            config_.anomaly_config,
+            config_.alert_agg_config,
+            config_.sip_key));
+        alert_queues.push_back(&shards_.back()->alert_queue);
     }
+
+    AlertSink alert_sink(std::move(alert_queues), config_.alert_sink_config);
+    alert_sink.start();
+
     for (auto& shard : shards_) {
         shard->thread = std::thread(&DpiEngine::worker_loop, this, std::ref(*shard));
     }
@@ -251,7 +308,7 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
         publish_clock(ts_us);
     }
 
-    // Signal shutdown and wait for ALL workers to drain queues and return every slot.
+    // 1. Signal all workers to drain packet queues & flush pending alert summaries, then join.
     for (auto& shard : shards_) {
         shard->stop_requested.store(true, std::memory_order_release);
     }
@@ -261,10 +318,15 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
         }
     }
 
-    // Reader close() strictly happens AFTER all slots are returned and workers joined.
+    // 2. ONLY AFTER all producer workers have joined, stop & join AlertSink to drain every alert.
+    alert_sink.stop_and_join();
+
+    // 3. Reader close() strictly happens AFTER all slots are returned and workers joined.
     reader->close();
 
     summary.reassembly_stats = reassembler.stats();
+    summary.alert_sink_stats = alert_sink.stats();
+    summary.retained_alerts = alert_sink.retained_events();
     summary.workers.reserve(shards_.size());
     for (auto& shard : shards_) {
         uint64_t returned = 0;
@@ -279,10 +341,14 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
         ws.dropped_packets = shard->reader_dropped_packets;
         ws.slots_returned = returned;
         ws.flow_stats = shard->flow_table.stats();
+        ws.anomaly_stats = shard->anomaly_detector.stats();
+        ws.alert_agg_stats = shard->alert_aggregator.stats();
         summary.total_processed += ws.processed_packets;
+        summary.total_dropped_alerts += ws.alert_agg_stats.dropped_alerts_queue_full;
         summary.workers.push_back(ws);
     }
 
+    // 4. Destroy shards sequentially: each FlowTable frees all ndpi_flow_struct* BEFORE NdpiModule exits.
     shards_.clear();
     return true;
 }
