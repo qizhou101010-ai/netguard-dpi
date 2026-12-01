@@ -7,9 +7,9 @@
 #include <string>
 #include <thread>
 #include <type_traits>
-#include <unordered_map>
 #include <vector>
 
+#include "netguard/fixed_table.hpp"
 #include "netguard/spsc_queue.hpp"
 
 namespace netguard {
@@ -35,7 +35,8 @@ enum class AlertSeverity : uint8_t {
 inline constexpr std::size_t kMaxAlertDetailLen = 128;
 
 // Strictly trivially-copyable POD alert slot sent over per-worker SpscQueue<AlertEvent>.
-// NEVER holds FlowEntry*, RawPacket*, or heap pointers (Grok W1 §1.5).
+// Supports both IPv4 (/24) and IPv6 (/48 + full 16-byte addresses) per Grok A3 #1.
+// NEVER holds FlowEntry*, RawPacket*, or heap pointers.
 struct AlertEvent {
     uint64_t timestamp_us = 0;
     uint32_t worker_id = 0;
@@ -44,9 +45,13 @@ struct AlertEvent {
     AlertSeverity severity = AlertSeverity::Medium;
     uint8_t addr_family = 4;
 
-    uint32_t peer_slash24 = 0;
+    uint32_t peer_slash24 = 0;  // IPv4 /24 prefix (0 for shard-level or IPv6)
+    uint64_t peer_prefix = 0;   // Unified aggregation key (IPv4 /24, IPv6 /48 tagged, or src_ip for PortScan)
+
     uint32_t src_ip = 0;
     uint32_t dst_ip = 0;
+    std::array<uint8_t, 16> src_ip6{};
+    std::array<uint8_t, 16> dst_ip6{};
     uint16_t src_port = 0;
     uint16_t dst_port = 0;
     uint8_t l4_proto = 0;
@@ -69,8 +74,8 @@ static_assert(std::is_trivially_copyable_v<AlertEvent>,
 [[nodiscard]] const char* alert_severity_name(AlertSeverity sev) noexcept;
 
 struct AlertAggregatorConfig {
-    uint64_t window_us = 5'000'000ULL;    // 5s sliding suppression window per (rule_id, peer /24)
-    std::size_t max_tracked_keys = 1024;  // Hard cap preventing unbounded memory growth under flood
+    uint64_t window_us = 5'000'000ULL;    // 5s sliding suppression window per (rule_id, peer_prefix)
+    std::size_t max_tracked_keys = 1024;  // Pre-allocated open-addressing cap (zero hot-path new)
 };
 
 struct AlertAggregatorStats {
@@ -78,13 +83,16 @@ struct AlertAggregatorStats {
     uint64_t edge_alerts_emitted = 0;
     uint64_t summary_alerts_emitted = 0;
     uint64_t suppressed_alerts = 0;
+    uint64_t overflow_folded_alerts = 0;
     uint64_t dropped_alerts_queue_full = 0;
     uint64_t window_table_evictions = 0;
 };
 
-// Producer-side per-worker sliding-window alert aggregator (Grok W1 §1.5).
-// Aggregates by (rule_id, peer_slash24) BEFORE enqueueing to SpscQueue<AlertEvent>,
-// sending only edge triggers and periodic summaries; never blocks when queue is full.
+// Producer-side per-worker sliding-window alert aggregator (Grok W1 §1.5 + A3 #1):
+// - Pre-allocated FixedHashTable with bounded O(1) clock eviction (zero hot-path heap alloc).
+// - When full of live keys under spoofed-prefix flood, folds overflow into a single per-rule
+//   shard overflow window (peer_prefix == 0) instead of flooding SpscQueue<AlertEvent> with edge triggers!
+// - Non-blocking SPSC push: increments dropped_alerts_queue_full if sink falls behind.
 class AlertAggregator {
 public:
     AlertAggregator(uint32_t worker_id,
@@ -110,15 +118,28 @@ private:
         AlertEvent last_sample{};
     };
 
-    static uint64_t make_key(AlertRuleId rule_id, uint32_t peer_slash24) noexcept;
+    struct OverflowState {
+        bool active = false;
+        uint64_t window_start_us = 0;
+        uint64_t last_seen_us = 0;
+        uint64_t suppressed_in_window = 0;
+        AlertEvent last_sample{};
+    };
+
+    static constexpr std::size_t kRuleSlots = 4;
+
+    static uint64_t make_key(AlertRuleId rule_id, uint64_t peer_prefix) noexcept;
+    static std::size_t rule_slot(AlertRuleId rule_id) noexcept;
+    void submit_to_overflow(const AlertEvent& raw_event, uint64_t now_us);
     void push_nonblocking(const AlertEvent& ev) noexcept;
-    void evict_one_key(uint64_t now_us);
 
     uint32_t worker_id_ = 0;
     SpscQueue<AlertEvent>* output_queue_ = nullptr;
     AlertAggregatorConfig config_{};
     AlertAggregatorStats stats_{};
-    std::unordered_map<uint64_t, WindowState> windows_;
+
+    FixedHashTable<uint64_t, WindowState> windows_;
+    std::array<OverflowState, kRuleSlots> overflow_windows_{};
 };
 
 struct AlertSinkConfig {

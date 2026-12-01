@@ -23,6 +23,16 @@ uint64_t raw_packet_timestamp_us(const pcpp::RawPacket& raw_packet) noexcept {
            static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
 }
 
+bool is_tcp_stealth_scan_flags(const TcpFlags& f) noexcept {
+    const bool is_null = (f.syn == 0U && f.ack == 0U && f.fin == 0U &&
+                          f.rst == 0U && f.psh == 0U && f.urg == 0U);
+    const bool is_fin_only = (f.fin == 1U && f.syn == 0U && f.ack == 0U &&
+                              f.rst == 0U && f.psh == 0U && f.urg == 0U);
+    const bool is_xmas = (f.fin == 1U && f.psh == 1U && f.urg == 1U &&
+                          f.syn == 0U && f.ack == 0U && f.rst == 0U);
+    return is_null || is_fin_only || is_xmas;
+}
+
 }  // namespace
 
 DpiEngine::DpiEngine(const EngineConfig& config) : config_(config) {
@@ -67,41 +77,62 @@ void DpiEngine::decode_to_slot(const pcpp::RawPacket& raw_packet,
 }
 
 void DpiEngine::process_slot_in_worker(WorkerShard& shard, const PacketSlot& slot) {
+    const bool sample_lat =
+        (config_.latency_sample_stride > 0U) &&
+        ((shard.worker_processed_packets % config_.latency_sample_stride) == 0U);
+    const auto t0 = sample_lat ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
+
     const FlowTableStats& pre = shard.flow_table.stats();
-    const uint64_t syn_drops_before =
-        pre.dropped_embryonic_pool_full + pre.dropped_embryonic_slash24_cap;
+    const uint64_t pre_created_emb = pre.created_embryonic;
+    const uint64_t pre_drop_prefix = pre.dropped_embryonic_slash24_cap;
+    const uint64_t pre_drop_pool = pre.dropped_embryonic_pool_full;
+    const uint64_t pre_drop_midstream = pre.dropped_midstream_tcp;
 
     FlowEntry* entry = shard.flow_table.on_packet(slot);
     const uint64_t now_us = shard.flow_table.current_now_us();
 
-    // Anomaly Rules 1 & 3: TCP SYN-only (SYN Flood + Port Scan), including rejected SYNs.
+    const FlowTableStats& post = shard.flow_table.stats();
     if (slot.l4_proto == static_cast<uint8_t>(L4Protocol::TCP) &&
-        slot.tcp_flags.is_syn_only() &&
         slot.is_fragment == 0U &&
         slot.is_icmp_error == 0U) {
-        const FlowTableStats& post = shard.flow_table.stats();
-        const uint64_t syn_drops_after =
-            post.dropped_embryonic_pool_full + post.dropped_embryonic_slash24_cap;
-        const bool dropped_syn = (syn_drops_after > syn_drops_before);
-        shard.anomaly_detector.on_syn_packet(slot, dropped_syn, now_us, shard.alert_aggregator);
+        if (slot.tcp_flags.is_syn_only()) {
+            const bool is_new_syn = (post.created_embryonic > pre_created_emb);
+            const bool dropped_prefix = (post.dropped_embryonic_slash24_cap > pre_drop_prefix);
+            const bool dropped_pool = (post.dropped_embryonic_pool_full > pre_drop_pool);
+            shard.anomaly_detector.on_syn_packet(
+                slot, is_new_syn, dropped_prefix, dropped_pool, now_us, shard.alert_aggregator);
+        } else if (post.dropped_midstream_tcp > pre_drop_midstream &&
+                   is_tcp_stealth_scan_flags(slot.tcp_flags)) {
+            // Fix Grok A3 #4: route TCP FIN-only / NULL / XMAS stealth scan probes to scanner table.
+            shard.anomaly_detector.on_stealth_scan_packet(slot, now_us, shard.alert_aggregator);
+        }
     }
 
-    // Anomaly Rule 2: DNS Tunneling / High-Entropy Subdomain (nDPI-identified or port 53 query).
+    // Anomaly Rule 2: DNS Queries (QR=0), Responses (QR=1), and segmented TCP DNS.
     const bool is_dns_by_ndpi =
         (entry != nullptr &&
          NdpiModule::is_dns_proto(entry->ndpi_master_proto, entry->ndpi_app_proto));
+    const bool is_udp = (slot.l4_proto == static_cast<uint8_t>(L4Protocol::UDP));
+    const bool is_tcp = (slot.l4_proto == static_cast<uint8_t>(L4Protocol::TCP));
     const bool is_dns_by_port =
-        ((slot.l4_proto == static_cast<uint8_t>(L4Protocol::UDP) ||
-          slot.l4_proto == static_cast<uint8_t>(L4Protocol::TCP)) &&
-         (slot.flow.dst_port == 53U || slot.flow.src_port == 53U));
+        ((is_udp || is_tcp) && (slot.flow.dst_port == 53U || slot.flow.src_port == 53U));
+    const uint16_t min_dns_payload = is_tcp ? 2U : 12U;
     if (slot.is_fragment == 0U &&
         slot.is_icmp_error == 0U &&
-        slot.payload_len >= 12U &&
+        slot.payload_len >= min_dns_payload &&
         (is_dns_by_ndpi || is_dns_by_port)) {
         shard.anomaly_detector.on_dns_packet(slot, entry, now_us, shard.alert_aggregator);
     }
 
     shard.worker_processed_packets++;
+
+    if (sample_lat) {
+        const auto t1 = std::chrono::steady_clock::now();
+        const uint64_t lat_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+        shard.latency_hist.record_us(lat_us);
+    }
 }
 
 void DpiEngine::worker_loop(WorkerShard& shard) {
@@ -116,17 +147,12 @@ void DpiEngine::worker_loop(WorkerShard& shard) {
                     std::chrono::microseconds(config_.artificial_worker_delay_us));
             }
 
-            // Return slot ownership back to Reader via free_queue (release).
             while (!shard.free_queue.try_push(slot_idx)) {
                 std::this_thread::yield();
             }
             continue;
         }
 
-        // Fix A2 #3: acquire Reader's latest monotonic clock BEFORE checking work_queue.empty().
-        // Because Reader pushes into work_queue (release) BEFORE publishing published_clock_us_ (release),
-        // observing global_ts followed by work_queue.empty() guarantees no older packet is queued
-        // in this shard, preventing false clock regressions even on ARM64 weak memory ordering.
         const uint64_t global_ts = published_clock_us_.load(std::memory_order_acquire);
         if (global_ts != kUnsetClock &&
             shard.work_queue.empty() &&
@@ -136,7 +162,6 @@ void DpiEngine::worker_loop(WorkerShard& shard) {
         }
 
         if (shard.stop_requested.load(std::memory_order_acquire)) {
-            // Drain any final slot pushed just before stop_requested became visible.
             if (shard.work_queue.try_pop(slot_idx)) {
                 const PacketSlot& slot = shard.slot_pool[slot_idx];
                 process_slot_in_worker(shard, slot);
@@ -145,7 +170,6 @@ void DpiEngine::worker_loop(WorkerShard& shard) {
                 }
                 continue;
             }
-            // Final clock sync + flush remaining periodic alert summaries before exiting.
             const uint64_t final_ts = published_clock_us_.load(std::memory_order_acquire);
             if (final_ts != kUnsetClock && final_ts > shard.flow_table.current_now_us()) {
                 shard.flow_table.advance_clock(final_ts);
@@ -201,7 +225,6 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
         shard->thread = std::thread(&DpiEngine::worker_loop, this, std::ref(*shard));
     }
 
-    // Single-threaded reassembler owned exclusively by Reader BEFORE symmetric worker dispatch.
     FragReassembler reassembler(config_.frag_config, config_.sip_key);
     ReassembledDatagram reassembled;
 
@@ -227,8 +250,8 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
         const std::size_t caplen = raw_len > 0 ? static_cast<std::size_t>(raw_len) : 0U;
         const uint32_t wirelen =
             frame_len > 0 ? static_cast<uint32_t>(frame_len) : static_cast<uint32_t>(caplen);
+        summary.total_wire_bytes += wirelen;
 
-        // Fix A2 #4: zero-heap-alloc offset parse into lightweight PacketMeta (no pcpp::Packet).
         const bool parsed_ok =
             parse_l2_frame(raw_packet.getRawData(), caplen, wirelen, ts_us, config_.sip_key, meta);
 
@@ -244,8 +267,6 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
         const uint8_t* payload_src = raw_packet.getRawData();
         std::size_t payload_src_len = caplen;
 
-        // Grok W1 §1.2: strip L2 -> reassemble ALL fragments (including tiny first fragments)
-        // BEFORE computing symmetric 5-tuple hash and picking target_worker.
         if (meta.is_fragment == 1U) {
             const FragResult fr =
                 reassembler.process_fragment(meta, raw_packet.getRawData(), caplen, reassembled);
@@ -286,25 +307,18 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
 
         uint32_t slot_idx = 0;
         if (!shard.free_queue.try_pop(slot_idx)) {
-            // Non-blocking drop when target worker pool is exhausted.
             shard.reader_dropped_packets++;
             summary.total_dropped++;
             publish_clock(ts_us);
             continue;
         }
 
-        // Fix A2 #4: write directly into acquired slot_pool[slot_idx] copying only copy_len bytes.
         populate_packet_slot(meta, payload_src, payload_src_len, shard.slot_pool[slot_idx]);
 
-        // Invariant: work_queue usable capacity (2 * pool_size - 1) >= pool_size,
-        // and only pool_size unique slot indices exist, so work_queue cannot overflow.
         const bool pushed = shard.work_queue.try_push(slot_idx);
         assert(pushed);
         (void)pushed;
         summary.total_dispatched++;
-
-        // Publish clock AFTER work_queue.try_push(release) so idle workers never advance ahead
-        // of packets already queued for them.
         publish_clock(ts_us);
     }
 
@@ -328,6 +342,8 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
     summary.alert_sink_stats = alert_sink.stats();
     summary.retained_alerts = alert_sink.retained_events();
     summary.workers.reserve(shards_.size());
+
+    LatencyHistogram merged_hist;
     for (auto& shard : shards_) {
         uint64_t returned = 0;
         uint32_t tmp = 0;
@@ -343,12 +359,25 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
         ws.flow_stats = shard->flow_table.stats();
         ws.anomaly_stats = shard->anomaly_detector.stats();
         ws.alert_agg_stats = shard->alert_aggregator.stats();
+        ws.latency_samples = shard->latency_hist.count();
+        ws.latency_p99_us = shard->latency_hist.percentile_us(0.99);
+        ws.latency_max_us = shard->latency_hist.max_us();
+
+        merged_hist.merge(shard->latency_hist);
         summary.total_processed += ws.processed_packets;
         summary.total_dropped_alerts += ws.alert_agg_stats.dropped_alerts_queue_full;
         summary.workers.push_back(ws);
     }
 
-    // 4. Destroy shards sequentially: each FlowTable frees all ndpi_flow_struct* BEFORE NdpiModule exits.
+    summary.latency_samples = merged_hist.count();
+    summary.latency_min_us = merged_hist.min_us();
+    summary.latency_mean_us = merged_hist.mean_us();
+    summary.latency_p50_us = merged_hist.percentile_us(0.50);
+    summary.latency_p95_us = merged_hist.percentile_us(0.95);
+    summary.latency_p99_us = merged_hist.percentile_us(0.99);
+    summary.latency_max_us = merged_hist.max_us();
+
+    // 4. Destroy shards sequentially: each FlowTable frees all remaining ndpi_flow_struct* BEFORE NdpiModule exits.
     shards_.clear();
     return true;
 }

@@ -1,0 +1,6 @@
+# NetGuard-DPI DNS Tunneling Suffix Allowlist (Muse A.4 FP-1)
+# One domain suffix per line; lines starting with '#' are comments.
+# Only exempts DNS_TUNNELING alerts after verifying benign traffic.
+.cloudfront.net
+.akamaihd.net
+.azureedge.net

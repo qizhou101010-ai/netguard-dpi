@@ -97,11 +97,18 @@ NdpiInspectResult NdpiModule::inspect_packet(ndpi_flow_struct* flow,
                                              const uint8_t* l3_data,
                                              uint16_t l3_len,
                                              uint64_t timestamp_ms,
-                                             bool giveup_if_unknown) noexcept {
+                                             bool giveup_if_unknown,
+                                             uint8_t in_pkt_dir,
+                                             bool seen_flow_beginning) noexcept {
     NdpiInspectResult out{};
     if (mod_ == nullptr || !finalized_ || flow == nullptr || l3_data == nullptr || l3_len < 20U) {
         return out;
     }
+
+    // Fix Grok A3 #2: pass explicit C2S/S2C packet direction via ndpi_flow_input_info.
+    struct ndpi_flow_input_info input_info{};
+    input_info.in_pkt_dir = in_pkt_dir;
+    input_info.seen_flow_beginning = seen_flow_beginning ? 1U : 0U;
 
     ndpi_protocol proto = ndpi_detection_process_packet(
         mod_,
@@ -109,7 +116,7 @@ NdpiInspectResult NdpiModule::inspect_packet(ndpi_flow_struct* flow,
         reinterpret_cast<const unsigned char*>(l3_data),
         static_cast<unsigned short>(l3_len),
         static_cast<u_int64_t>(timestamp_ms),
-        nullptr);
+        &input_info);
 
     uint16_t master = proto.proto.master_protocol;
     uint16_t app = proto.proto.app_protocol;

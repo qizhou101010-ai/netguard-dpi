@@ -8,7 +8,7 @@ on:
 
 jobs:
   asan-ubsan:
-    name: Ubuntu 24.04 (ASAN + UBSAN)
+    name: Ubuntu 24.04 (ASAN + UBSAN + M4 Smoke)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -17,7 +17,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build pkg-config autoconf automake libtool libpcap-dev libgtest-dev
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config autoconf automake libtool libpcap-dev libgtest-dev python3
 
       - name: Install prebuilt PcapPlusPlus v24.09
         run: |
@@ -59,6 +59,18 @@ jobs:
 
       - name: Run Unit Tests (ASAN + UBSAN)
         run: ctest --test-dir build --output-on-failure -V
+
+      - name: Smoke Test M4 Synthetic PCAP + CLI Summary JSON + Allowlists
+        run: |
+          python3 scripts/generate_synth_pcap.py --out /tmp/ci_synth.pcap --packets 20000 --seed 42
+          ./build/netguard_dpi \
+            --pcap /tmp/ci_synth.pcap \
+            --workers 4 \
+            --dns-allowlist configs/dns_allowlist.example.txt \
+            --syn-trusted-net configs/syn_trusted_net.example.txt \
+            --alert-jsonl /tmp/ci_alerts.jsonl \
+            --summary-json /tmp/ci_summary.json
+          cat /tmp/ci_summary.json
 
   tsan:
     name: Ubuntu 24.04 (ThreadSanitizer)
@@ -112,3 +124,27 @@ jobs:
 
       - name: Run Unit Tests (TSAN)
         run: ctest --test-dir build-tsan --output-on-failure -V
+
+  arm64-spsc:
+    name: RK3588 ARM64 Cross-Compile & SPSC Stress
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install aarch64 cross-compiler and QEMU user emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-aarch64-linux-gnu qemu-user file
+
+      - name: Cross-compile standalone ARM64 SPSC weak-memory stress test
+        run: |
+          aarch64-linux-gnu-g++ --version
+          aarch64-linux-gnu-g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -pthread -static \
+            -Iinclude tests/spsc_arm64_stress.cpp -o build_spsc_arm64
+          file build_spsc_arm64
+          file build_spsc_arm64 | grep -q "ARM aarch64"
+
+      - name: Run ARM64 binary under qemu-aarch64
+        run: |
+          qemu-aarch64 ./build_spsc_arm64 --rounds 5 --items 100000 --cap 256

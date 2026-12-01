@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(netguard_dpi VERSION 0.3.0 LANGUAGES C CXX)
+project(netguard_dpi VERSION 0.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -68,6 +68,7 @@ if(NETGUARD_BUILD_TESTS)
         tests/test_reassembly_m25.cpp
         tests/test_engine_m2.cpp
         tests/test_ndpi_and_alerts_m3.cpp
+        tests/test_a3_and_m4.cpp
     )
     target_link_libraries(netguard_tests PRIVATE
         netguard_core

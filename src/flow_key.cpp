@@ -92,6 +92,21 @@ std::size_t SymmetricFlowHash::operator()(const FlowKey& flow) const noexcept {
     return static_cast<std::size_t>(symmetric_flow_hash64(flow, key));
 }
 
+uint64_t extract_source_prefix_key(const FlowKey& flow) noexcept {
+    if (flow.addr_family == 6U) {
+        // True /48 IPv6 prefix: top 6 bytes (48 bits) tagged with kIpv6PrefixTagBit.
+        const uint64_t p48 =
+            (static_cast<uint64_t>(flow.src_ip6[0]) << 40) |
+            (static_cast<uint64_t>(flow.src_ip6[1]) << 32) |
+            (static_cast<uint64_t>(flow.src_ip6[2]) << 24) |
+            (static_cast<uint64_t>(flow.src_ip6[3]) << 16) |
+            (static_cast<uint64_t>(flow.src_ip6[4]) << 8) |
+            static_cast<uint64_t>(flow.src_ip6[5]);
+        return kIpv6PrefixTagBit | p48;
+    }
+    return static_cast<uint64_t>(flow.src_ip & 0xFFFFFF00U);
+}
+
 std::string format_ipv4_host_order(uint32_t ip_host_order) {
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u",
@@ -100,6 +115,48 @@ std::string format_ipv4_host_order(uint32_t ip_host_order) {
                   (ip_host_order >> 8) & 0xFFU,
                   ip_host_order & 0xFFU);
     return std::string(buf);
+}
+
+std::string format_ipv6(const std::array<uint8_t, 16>& ip6) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf),
+                  "%x:%x:%x:%x:%x:%x:%x:%x",
+                  (static_cast<unsigned>(ip6[0]) << 8) | ip6[1],
+                  (static_cast<unsigned>(ip6[2]) << 8) | ip6[3],
+                  (static_cast<unsigned>(ip6[4]) << 8) | ip6[5],
+                  (static_cast<unsigned>(ip6[6]) << 8) | ip6[7],
+                  (static_cast<unsigned>(ip6[8]) << 8) | ip6[9],
+                  (static_cast<unsigned>(ip6[10]) << 8) | ip6[11],
+                  (static_cast<unsigned>(ip6[12]) << 8) | ip6[13],
+                  (static_cast<unsigned>(ip6[14]) << 8) | ip6[15]);
+    return std::string(buf);
+}
+
+std::string format_prefix_key(uint64_t prefix_key, uint8_t addr_family) {
+    if (prefix_key == 0U) {
+        return addr_family == 6U ? "::/0" : "0.0.0.0/0";
+    }
+    if ((prefix_key & kIpv6PrefixTagBit) != 0U || addr_family == 6U) {
+        const uint64_t p48 = prefix_key & 0x0000FFFFFFFFFFFFULL;
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%x:%x:%x::/48",
+                      static_cast<unsigned>((p48 >> 32) & 0xFFFFU),
+                      static_cast<unsigned>((p48 >> 16) & 0xFFFFU),
+                      static_cast<unsigned>(p48 & 0xFFFFU));
+        return std::string(buf);
+    }
+    return format_ipv4_host_order(static_cast<uint32_t>(prefix_key & 0xFFFFFF00U)) + "/24";
+}
+
+bool parse_ipv4_slash24(const std::string& text, uint64_t& out_prefix_key) noexcept {
+    unsigned a = 0, b = 0, c = 0, d = 0, mask = 24;
+    const int n = std::sscanf(text.c_str(), "%u.%u.%u.%u/%u", &a, &b, &c, &d, &mask);
+    if (n < 4 || a > 255U || b > 255U || c > 255U || d > 255U || (n == 5 && mask != 24U)) {
+        return false;
+    }
+    const uint32_t ip = (a << 24) | (b << 16) | (c << 8);
+    out_prefix_key = static_cast<uint64_t>(ip);
+    return true;
 }
 
 }  // namespace netguard

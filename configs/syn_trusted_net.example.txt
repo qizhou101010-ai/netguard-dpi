@@ -1,0 +1,5 @@
+# NetGuard-DPI Trusted NAT Egress IPv4 /24 Policy (Muse A.4 FP-2)
+# Verified enterprise NAT egress prefixes receive relaxed per-/24 SYN thresholds
+# while keeping global shard SYN protection active.
+203.0.113.0/24
+198.51.100.0/24

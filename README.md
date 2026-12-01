@@ -1,37 +1,34 @@
 # NetGuard-DPI
 
-High-performance Linux C++17 multi-threaded Deep Packet Inspection (DPI) and traffic anomaly detection engine, built on top of [PcapPlusPlus v24.09](https://github.com/seladb/PcapPlusPlus) and pinned [nDPI 4.14](https://github.com/ntop/nDPI).
+High-performance Linux C++17 multi-threaded Deep Packet Inspection (DPI) and traffic anomaly detection engine, built on top of [PcapPlusPlus v24.09](https://github.com/seladb/PcapPlusPlus) and pinned [nDPI 4.14](https://github.com/ntop/nDPI), targeting both x86_64 Ubuntu and **RK3588 ARM64 Linux**.
 
-## Roadmap
+## Milestones
 
-- **M1 (Done)**: Reproducible Ubuntu 24.04 C++17 Docker toolchain, zero-heap-alloc `PacketView`, direction-invariant symmetric 5-tuple hashing (`FlowKey`), offline PCAP/PCAPNG decoding, throughput metrics, and GoogleTest + ASAN/UBSAN suite.
-- **M2 (Done)**: Multi-threaded symmetric-hash dispatcher (`DpiEngine`), bounded POD `PacketSlot` pool per worker, cache-line-aligned `acquire/release` SPSC rings (x86 + ARM64 weak memory model safe), single-thread-owned sharded `FlowTable` (zero shared writes, zero ABA), process-seeded SipHash-2-4 (HashDoS defense), separate fixed-capacity pools + per-`/24` caps, injected monotonic clock + intrusive O(1) timing wheel + TCP `TIME_WAIT`, verified under dual CI (ASAN+UBSAN & ThreadSanitizer).
-- **M2.5 (Done)**:
-  - **Zero-heap-alloc offset L2/L3/L4 decoder** (`packet_parser`): strips stacked Ethernet / 802.1Q / QinQ / MPLS / PPPoE without constructing `pcpp::Packet` on the hot path, writes directly into acquired `PacketSlot` copying only `copy_len` bytes.
-  - **Pre-dispatch IPv4/IPv6 `FragReassembler`**: separate `(addr_family, src, dst, proto, frag_id)` SipHash key space, 4 configurable hard caps (per-key frags/bytes, pending entries, 2s timeout), IPv4 overlapping fragment drop (first-wins) & IPv6 RFC 5722 full-datagram discard, tiny first fragment protection, unified `unlink_and_release()` cleanup.
-  - **ICMP Error Inner 5-Tuple Routing & Idle-Shard Aging**: ICMPv4/v6 error messages route by inner 5-tuple (lookup-only, zero creation); Reader publishes monotonic clock (`release`) so skewed/quiet workers (`acquire` + `work_queue.empty()`) still expire idle flows cleanly.
-- **M3 (Current)**:
-  - **Per-Worker Pinned `nDPI 4.14` (`NdpiModule`)**: each worker owns an exclusive finalized `ndpi_detection_module_struct` (zero shared hot-path access, cold-path init/exit mutex-serialized for TSan).
-  - **Lazy Zero-Waste Lifecycle**: `ndpi_flow_struct` is allocated via `ndpi_flow_malloc(ndpi_detection_get_sizeof_ndpi_flow_struct())` ONLY on payload-bearing `Established` / `UdpActive` flows (zero nDPI allocation on spoofed `Embryonic` SYN floods), freed strictly in the single unified `FlowTable::unlink_and_release()` path via `ndpi_free_flow()`, with `FlowTable` destroyed strictly before `NdpiModule`.
-  - **<= 16-Packet Fast Path & Metadata Extraction**: passes exact L3 pointer + clamped L3 length + millisecond timestamp; copies TLS SNI, DNS QNAME, and HTTP Host into fixed-size `FlowEntry` arrays; stops feeding nDPI once extra dissection completes, nDPI gives up, or 16 packets are reached.
-  - **Anomaly Detection Rules (`AnomalyDetector`)**: per-`/24` & distributed shard SYN Flood detection, lossless full-QNAME DNS tunneling / Shannon entropy detection (immune to nDPI's 79-byte `host_server_name` cap and compression-pointer loops), and per-source TCP SYN distinct-port scan detection.
-  - **Producer-Side Sliding-Window Aggregation & Async SPSC Sink (`AlertAggregator` + `AlertSink`)**: aggregates raw alerts inside each worker by `(rule_id, peer /24)` into Edge Triggers and Periodic Summaries BEFORE pushing POD `AlertEvent`s to per-worker `SpscQueue<AlertEvent>` queues; drops non-blocking on overflow (`dropped_alerts`) without stalling workers; single decoupled `AlertSink` thread drains all queues to JSONL without ever touching `FlowTable`.
-- **M4 (Next)**: `perf` flamegraph profiling, public dataset benchmarks (`CIC-DDoS2019` 200MB slice & `CIC-Bell-DNS-EXF-2021` 270.8MB, cold vs. warm page cache), and RK3588 ARM64 cross-verification of SPSC weak memory ordering.
+- **M1 (Done)**: Ubuntu 24.04 C++17 Docker toolchain, zero-heap-alloc `PacketView`, direction-invariant symmetric 5-tuple hashing (`FlowKey`), offline PCAP/PCAPNG decoding, and GoogleTest + ASAN/UBSAN suite.
+- **M2 (Done)**: Multi-threaded symmetric-hash dispatcher (`DpiEngine`), bounded POD `PacketSlot` pool per worker, cache-line-aligned `acquire/release` SPSC rings, single-thread-owned sharded `FlowTable` (zero shared writes, zero ABA), process-seeded SipHash-2-4, separate fixed-capacity pools + per-prefix caps, injected monotonic clock + intrusive O(1) timing wheel + TCP `TIME_WAIT`.
+- **M2.5 (Done)**: Zero-heap-alloc offset L2/L3/L4 parser (Ethernet / 802.1Q / QinQ / MPLS / PPPoE), pre-dispatch IPv4/IPv6 `FragReassembler` (4 hard caps, IPv4 first-wins overlap drop, IPv6 RFC 5722 full drop, tiny first fragment protection), ICMP error inner 5-tuple lookup-only routing, ascending early-stop timing wheel, and Reader-published monotonic clock for idle-shard aging.
+- **M3 + Hardening (Done)**:
+  - **Per-Worker Pinned `nDPI 4.14` (`NdpiModule`)**: exclusive finalized module per worker, explicit `in_pkt_dir` (C2S/S2C) via `ndpi_flow_input_info`, lazy allocation ONLY on payload-bearing flows (0 allocation on spoofed `Embryonic` SYN floods), short-lived TCP `FIN`-piggybacked & half-close `TimeWait` classification, immediate `ndpi_free_flow()` upon classification + unified `unlink_and_release()` fallback.
+  - **Hardened `AnomalyDetector` & `AlertAggregator`**: pre-allocated open-addressing `FixedHashTable` with bounded O(1) clock-hand eviction (zero hot-path `new`), aggregator overflow folding into shard-level key `0` shielding the SPSC queue under spoofed-prefix floods, pool-full victim separation, SYN retransmit dedup, true IPv6 `/48` prefix + 16-byte IPv6 JSONL output, DNS entropy-gated detection + 23-byte sliced-subdomain cumulative tracking + `QR=1` TXT/NULL/CNAME response inspection + segmented TCP DNS reassembly, vertical + horizontal port/host sweep detection with 1-hit priority eviction + FIN/NULL/XMAS stealth scans.
+- **M4 (Current)**:
+  - Per-worker zero-alloc `LatencyHistogram` (P50 / P95 / P99 / Max microseconds) + exact wire-byte Gbps + `--summary-json` output.
+  - Production false-positive controls: `--dns-allowlist` (CDN/enterprise suffix allowlist) & `--syn-trusted-net` (NAT egress `/24` policy).
+  - Reproducible M4 toolkit: `scripts/generate_synth_pcap.py` (1M-packet synthetic PCAP), `scripts/run_bench_matrix.sh` (1/2/4/8 workers × nDPI on/off × cold/warm page cache + RSS), `scripts/eval_recall_fpr.py` (idempotent Recall/FPR/Precision JSON+CSV evaluator), `scripts/profile_perf.sh` (`perf` FlameGraph & `perf c2c`).
+  - **RK3588 ARM64 Cross-Verification**: `cmake/toolchain-aarch64-linux-gnu.cmake` + standalone `tests/spsc_arm64_stress.cpp` verified in CI Job 3 (`aarch64-linux-gnu-g++` + `qemu-aarch64`) and ready to `scp` onto physical RK3588 hardware.
 
 ## Build & Test (Docker Ubuntu 24.04)
 
 ```bash
 docker build -f docker/Dockerfile.dev -t netguard-dpi-dev .
+
+# ASAN + UBSAN
 docker run --rm -v "$PWD:/workspace" netguard-dpi-dev bash -c "
   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNETGUARD_ENABLE_ASAN=ON &&
   cmake --build build --parallel &&
   ctest --test-dir build --output-on-failure -V
 "
-```
 
-Run with ThreadSanitizer:
-
-```bash
+# ThreadSanitizer
 docker run --rm -v "$PWD:/workspace" netguard-dpi-dev bash -c "
   cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNETGUARD_ENABLE_TSAN=ON &&
   cmake --build build-tsan --parallel &&
@@ -39,15 +36,36 @@ docker run --rm -v "$PWD:/workspace" netguard-dpi-dev bash -c "
 "
 ```
 
-## CLI Usage
+## CLI Usage & M4 Benchmarking
 
 ```bash
-# M3 multi-worker DPI + nDPI 4.14 + anomaly detection + async JSONL alert sink
-./build/netguard_dpi --pcap sample.pcap --workers 4 --slots 512 --alert-jsonl alerts.jsonl
+# Release build for quantitative M4 benchmarks (do NOT benchmark ASAN builds)
+cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-release --parallel
 
-# Disable nDPI for pure L2-L4 baseline comparison
-./build/netguard_dpi --pcap sample.pcap --workers 4 --no-ndpi
+# Run multi-worker DPI with allowlists, async JSONL alerts, and machine-readable summary JSON
+./build-release/netguard_dpi \
+  --pcap sample.pcap \
+  --workers 4 \
+  --dns-allowlist configs/dns_allowlist.example.txt \
+  --syn-trusted-net configs/syn_trusted_net.example.txt \
+  --alert-jsonl alerts.jsonl \
+  --summary-json summary.json
 
-# Single-thread diagnostic packet dump
-./build/netguard_dpi --pcap sample.pcap --sample 5
+# Run full 1/2/4/8-worker x (nDPI off/on) x (cold/warm) benchmark matrix
+bash scripts/run_bench_matrix.sh ./build-release/netguard_dpi /tmp/synth_1m.pcap ./bench_results
+
+# Evaluate Recall / FPR against ground-truth CSV
+python3 scripts/eval_recall_fpr.py \
+  --dataset CIC-Bell-DNS-EXF-2021 \
+  --pcap dns-exf-2021.pcap \
+  --alerts-jsonl alerts.jsonl \
+  --ground-truth-csv gt.csv \
+  --summary-json summary.json
+
+# Cross-compile standalone SPSC weak-memory stress binary for RK3588 ARM64
+aarch64-linux-gnu-g++ -std=c++17 -O2 -pthread -static -Iinclude \
+  tests/spsc_arm64_stress.cpp -o netguard_spsc_arm64_stress
+# Copy to RK3588 and run 20 rounds:
+# scp netguard_spsc_arm64_stress user@rk3588:~ && ssh user@rk3588 './netguard_spsc_arm64_stress --rounds 20 --items 500000'
 ```

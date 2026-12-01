@@ -229,11 +229,17 @@ TEST(NdpiAndAlertsM3Test, TlsSniExtractionAndZeroLeakAcrossAllLifecyclePaths) {
     EXPECT_STREQ(tls_entry->sni.data(), "api.example.org");
     EXPECT_EQ(table.stats().ndpi_sni_extracted, 1U);
 
-    // 3. Exit Path A: FIN -> TIME_WAIT -> Timeout -> unlink_and_release() frees nDPI flow.
+    // 3. Exit Path A: FIN -> TIME_WAIT -> Timeout -> unlink_and_release() frees nDPI flow
+    // (or if nDPI already finished full dissection on ClientHello, it was freed early per Grok A3 #2).
     auto fin = build_tcp_packet("10.1.1.10", "10.2.2.20", 51000, 443, 1001 + static_cast<uint32_t>(ch_payload.size()),
                                 2001, false, true, true, false, {}, 1'050'000ULL);
     ASSERT_NE(table.on_packet(to_slot(fin, sip_key)), nullptr);
-    EXPECT_EQ(table.stats().ndpi_flows_freed, 0U);
+    if (tls_entry->ndpi_classified) {
+        EXPECT_EQ(tls_entry->ndpi_flow, nullptr);
+        EXPECT_EQ(table.stats().ndpi_flows_freed, 1U);
+    } else {
+        EXPECT_EQ(table.stats().ndpi_flows_freed, 0U);
+    }
 
     // 4. Exit Path B: UDP DNS query -> timeout expiration frees nDPI flow.
     const auto dns_payload = build_dns_query_payload("www.github.com");

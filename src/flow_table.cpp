@@ -13,17 +13,6 @@ inline std::size_t tick_to_slot(uint64_t tick_sec) noexcept {
     return static_cast<std::size_t>(tick_sec & (FlowTable::kWheelSlots - 1));
 }
 
-inline uint32_t extract_slash24_bucket(const FlowKey& flow) noexcept {
-    if (flow.addr_family == 6U) {
-        // Group IPv6 by /48 prefix top 32 bits for coarse anti-flood bucketing.
-        return (static_cast<uint32_t>(flow.src_ip6[0]) << 24) |
-               (static_cast<uint32_t>(flow.src_ip6[1]) << 16) |
-               (static_cast<uint32_t>(flow.src_ip6[2]) << 8) |
-               static_cast<uint32_t>(flow.src_ip6[3]);
-    }
-    return flow.src_ip & 0xFFFFFF00U;
-}
-
 template <std::size_t N>
 void copy_host_bounded(const char* src, std::array<char, N>& dst) noexcept {
     if (src == nullptr || src[0] == '\0') {
@@ -69,8 +58,8 @@ FlowTable::FlowTable(const FlowTableConfig& config, SipHashKey sip_key, NdpiModu
                       config_.max_established_flows +
                       config_.max_udp_flows +
                       config_.max_tunnel_flows);
-    embryonic_per_slash24_.reserve(config_.max_embryonic_flows);
-    udp_per_slash24_.reserve(config_.max_udp_flows);
+    embryonic_per_prefix_.reserve(config_.max_embryonic_flows);
+    udp_per_prefix_.reserve(config_.max_udp_flows);
 }
 
 FlowTable::~FlowTable() {
@@ -121,8 +110,8 @@ void FlowTable::return_to_pool(FlowEntry* entry) {
     const uint32_t idx = entry->pool_index;
     const PoolKind kind = entry->pool_kind;
     entry->state = FlowState::Free;
-    entry->tracks_embryonic_slash24 = false;
-    entry->tracks_udp_slash24 = false;
+    entry->tracks_embryonic_prefix = false;
+    entry->tracks_udp_prefix = false;
     entry->ndpi_flow = nullptr;
     entry->wheel_slot = -1;
     entry->wheel_prev = nullptr;
@@ -149,8 +138,6 @@ void FlowTable::wheel_link(FlowEntry* entry, uint64_t expire_time_us) {
     const std::size_t slot = tick_to_slot(expire_time_us / kUsPerSec);
     entry->wheel_slot = static_cast<int32_t>(slot);
 
-    // Keep each wheel bucket sorted ascending by expire_time_us.
-    // Scanning backward from tail is O(1) for monotonic arrivals of the same timeout class.
     FlowEntry* pos = wheel_tails_[slot];
     while (pos != nullptr && pos->expire_time_us > expire_time_us) {
         pos = pos->wheel_prev;
@@ -198,40 +185,50 @@ void FlowTable::wheel_unlink(FlowEntry* entry) {
 }
 
 void FlowTable::wheel_reschedule(FlowEntry* entry, uint64_t new_expire_time_us) {
-    // Always unlink & re-link in sorted position so ascending bucket order never breaks.
     wheel_unlink(entry);
     wheel_link(entry, new_expire_time_us);
 }
 
-void FlowTable::decrement_slash24_counters(FlowEntry* entry) {
-    if (entry->tracks_embryonic_slash24) {
-        auto it = embryonic_per_slash24_.find(entry->src_slash24);
-        if (it != embryonic_per_slash24_.end()) {
+void FlowTable::decrement_prefix_counters(FlowEntry* entry) {
+    if (entry->tracks_embryonic_prefix) {
+        auto it = embryonic_per_prefix_.find(entry->src_prefix_key);
+        if (it != embryonic_per_prefix_.end()) {
             if (it->second <= 1U) {
-                embryonic_per_slash24_.erase(it);
+                embryonic_per_prefix_.erase(it);
             } else {
                 it->second--;
             }
         }
-        entry->tracks_embryonic_slash24 = false;
+        entry->tracks_embryonic_prefix = false;
     }
 
-    if (entry->tracks_udp_slash24) {
-        auto it = udp_per_slash24_.find(entry->src_slash24);
-        if (it != udp_per_slash24_.end()) {
+    if (entry->tracks_udp_prefix) {
+        auto it = udp_per_prefix_.find(entry->src_prefix_key);
+        if (it != udp_per_prefix_.end()) {
             if (it->second <= 1U) {
-                udp_per_slash24_.erase(it);
+                udp_per_prefix_.erase(it);
             } else {
                 it->second--;
             }
         }
-        entry->tracks_udp_slash24 = false;
+        entry->tracks_udp_prefix = false;
+    }
+}
+
+void FlowTable::release_ndpi_flow(FlowEntry* entry) noexcept {
+    if (entry != nullptr && entry->ndpi_flow != nullptr) {
+        NdpiModule::free_flow(entry->ndpi_flow);
+        entry->ndpi_flow = nullptr;
+        stats_.ndpi_flows_freed++;
+        if (stats_.ndpi_flows_active > 0) {
+            stats_.ndpi_flows_active--;
+        }
     }
 }
 
 void FlowTable::unlink_and_release(FlowEntry* entry, ReleaseReason reason) {
     wheel_unlink(entry);
-    decrement_slash24_counters(entry);
+    decrement_prefix_counters(entry);
     flow_map_.erase(entry->canonical_key);
 
     switch (entry->state) {
@@ -273,17 +270,7 @@ void FlowTable::unlink_and_release(FlowEntry* entry, ReleaseReason reason) {
         stats_.released_on_shutdown++;
     }
 
-    // M3 single unified nDPI release point (Grok W1 §1.4 & Muse 3.6):
-    // Timeout, EmbryonicClosed, and Shutdown all converge here — zero leak, zero double-free.
-    if (entry->ndpi_flow != nullptr) {
-        NdpiModule::free_flow(entry->ndpi_flow);
-        entry->ndpi_flow = nullptr;
-        stats_.ndpi_flows_freed++;
-        if (stats_.ndpi_flows_active > 0) {
-            stats_.ndpi_flows_active--;
-        }
-    }
-
+    release_ndpi_flow(entry);
     return_to_pool(entry);
 }
 
@@ -300,7 +287,10 @@ void FlowTable::inspect_ndpi(FlowEntry* entry, const PacketSlot& slot) {
     if (ndpi_module_ == nullptr || entry == nullptr) {
         return;
     }
-    if (entry->state != FlowState::Established && entry->state != FlowState::UdpActive) {
+    // Fix Grok A3 #2: allow TimeWait flows to finish classifying half-close payloads/responses.
+    if (entry->state != FlowState::Established &&
+        entry->state != FlowState::TimeWait &&
+        entry->state != FlowState::UdpActive) {
         return;
     }
     if (entry->ndpi_classified) {
@@ -308,18 +298,20 @@ void FlowTable::inspect_ndpi(FlowEntry* entry, const PacketSlot& slot) {
         return;
     }
     if (slot.payload_len == 0U) {
-        // Pure control / zero-payload ACKs do not allocate nDPI state or consume the 16-packet budget.
         return;
     }
     if (slot.l3_offset >= slot.copy_len) {
         return;
     }
 
-    // Grok W1 §1.4: pass exact L3 pointer and remaining L3 length (never Ethernet caplen).
+    // Fix Grok A3 #2: pass captured L3 remaining length without trusting a forged shorter l3_total_len.
+    // Only trim trailing Ethernet 60B minimum-frame padding when wirelen == 60.
     const uint16_t avail_l3 = static_cast<uint16_t>(slot.copy_len - slot.l3_offset);
-    const uint16_t l3_len =
-        (slot.l3_total_len > 0U && slot.l3_total_len < avail_l3) ? slot.l3_total_len : avail_l3;
     const uint16_t min_l3 = (slot.is_ipv6 == 1U) ? 40U : 20U;
+    uint16_t l3_len = avail_l3;
+    if (slot.wirelen == 60U && slot.l3_total_len >= min_l3 && slot.l3_total_len < avail_l3) {
+        l3_len = slot.l3_total_len;
+    }
     if (l3_len < min_l3) {
         return;
     }
@@ -327,8 +319,8 @@ void FlowTable::inspect_ndpi(FlowEntry* entry, const PacketSlot& slot) {
     if (entry->ndpi_flow == nullptr) {
         entry->ndpi_flow = NdpiModule::alloc_flow();
         if (entry->ndpi_flow == nullptr) {
+            // Fix Grok A3 #2: do not permanently mark classified on transient allocation failure.
             stats_.ndpi_alloc_failures++;
-            entry->ndpi_classified = true;
             return;
         }
         stats_.ndpi_flows_allocated++;
@@ -339,12 +331,15 @@ void FlowTable::inspect_ndpi(FlowEntry* entry, const PacketSlot& slot) {
     stats_.ndpi_packets_inspected++;
 
     const bool reached_limit = (entry->ndpi_packets_fed >= config_.ndpi_max_packets_per_flow);
+    const uint8_t pkt_dir = is_reverse_direction(slot, entry) ? 1U : 0U;
     const NdpiInspectResult res = ndpi_module_->inspect_packet(
         entry->ndpi_flow,
         slot.bytes.data() + slot.l3_offset,
         l3_len,
         slot.timestamp_us / 1000ULL,
-        reached_limit);
+        reached_limit,
+        pkt_dir,
+        entry->seen_flow_beginning);
 
     if (res.detected) {
         entry->ndpi_master_proto = res.master_proto;
@@ -372,13 +367,14 @@ void FlowTable::inspect_ndpi(FlowEntry* entry, const PacketSlot& slot) {
         }
     }
 
-    // Fast-path cutoff: stop feeding nDPI once extra dissection is finished, nDPI gave up,
-    // or the <=16-packet budget is reached.
+    // Fast-path cutoff + Fix Grok A3 #2: free ndpi_flow_struct immediately once classified
+    // instead of pinning ~2.4KB/flow across 30s Established + 10s TimeWait lifetime.
     if ((res.detected && !res.extra_dissection_possible) ||
         res.failed_with_unknown ||
         reached_limit) {
         entry->ndpi_classified = true;
         stats_.ndpi_flows_classified++;
+        release_ndpi_flow(entry);
     }
 }
 
@@ -408,7 +404,6 @@ uint64_t FlowTable::advance_clock(uint64_t now_us) {
         while (cur != nullptr) {
             stats_.wheel_nodes_scanned++;
             if (cur->expire_time_us > current_now_us_) {
-                // Strictly ascending order guarantees all remaining nodes in this slot are unexpired.
                 break;
             }
             FlowEntry* next = cur->wheel_next;
@@ -425,8 +420,6 @@ uint64_t FlowTable::advance_clock(uint64_t now_us) {
 FlowEntry* FlowTable::promote_embryonic(FlowEntry* old_entry, uint64_t now_us) {
     FlowEntry* promoted = alloc_from_pool(PoolKind::EstablishedPool);
     if (promoted == nullptr) {
-        // Fix A2 #2: never delete a valid embryonic flow when established_pool_ is full.
-        // Keep the flow in Embryonic state and refresh its embryonic timeout.
         stats_.dropped_promotion_pool_full++;
         wheel_reschedule(old_entry, now_us + config_.embryonic_timeout_us);
         return old_entry;
@@ -438,18 +431,17 @@ FlowEntry* FlowTable::promote_embryonic(FlowEntry* old_entry, uint64_t now_us) {
     promoted->initiator_ip = old_entry->initiator_ip;
     promoted->initiator_port = old_entry->initiator_port;
     promoted->initiator_ip6 = old_entry->initiator_ip6;
+    promoted->seen_flow_beginning = old_entry->seen_flow_beginning;
     promoted->created_us = old_entry->created_us;
     promoted->last_seen_us = now_us;
     promoted->packet_count = old_entry->packet_count;
     promoted->byte_count = old_entry->byte_count;
 
-    // Transfer any nDPI state defensively (always nullptr for Embryonic due to lazy alloc).
     promoted->ndpi_flow = old_entry->ndpi_flow;
     old_entry->ndpi_flow = nullptr;
 
-    // Detach old embryonic entry cleanly and swap map pointer to promoted entry.
     wheel_unlink(old_entry);
-    decrement_slash24_counters(old_entry);
+    decrement_prefix_counters(old_entry);
     stats_.active_embryonic--;
     return_to_pool(old_entry);
 
@@ -464,7 +456,6 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
     advance_clock(slot.timestamp_us);
     const uint64_t now_us = current_now_us_;
 
-    // Fix A2 #1: unreassembled fragments must never enter the flow table or consume quota.
     if (slot.is_fragment == 1U || slot.is_ipv4_fragment == 1U) {
         stats_.dropped_unreassembled_fragment++;
         return nullptr;
@@ -472,7 +463,6 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
 
     const FlowKey canonical = slot.flow.canonical();
 
-    // Grok W1 §1.2 & T11/T12: ICMP error messages ONLY lookup inner 5-tuple; never create flows.
     if (slot.is_icmp_error == 1U) {
         auto it = flow_map_.find(canonical);
         if (it != flow_map_.end()) {
@@ -483,7 +473,6 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
         return nullptr;
     }
 
-    // Fix A2 #1: non-error ICMP packets do not create business flows in established_pool_.
     if (slot.l4_proto == static_cast<uint8_t>(L4Protocol::ICMP)) {
         stats_.dropped_icmp_non_error++;
         return nullptr;
@@ -498,6 +487,10 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
 
         if (entry->state == FlowState::TimeWait) {
             stats_.packets_in_time_wait++;
+            // Fix Grok A3 #2: continue nDPI on half-close server responses until classified!
+            if (!entry->ndpi_classified && slot.payload_len > 0U) {
+                inspect_ndpi(entry, slot);
+            }
             return entry;
         }
 
@@ -521,8 +514,6 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
                 unlink_and_release(entry, ReleaseReason::EmbryonicClosed);
                 return nullptr;
             }
-            // Fix A2 #1: require reverse SYN-ACK to promote Embryonic -> Established.
-            // A forward bare ACK cannot escape the 2s embryonic timeout.
             const bool is_reverse_syn_ack =
                 is_tcp &&
                 slot.tcp_flags.syn == 1U &&
@@ -540,6 +531,10 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
 
         // Established TCP flow
         if (is_close) {
+            // Fix Grok A3 #2: inspect payload piggybacked on FIN BEFORE transitioning to TimeWait!
+            if (slot.tcp_flags.fin == 1U && !entry->ndpi_classified && slot.payload_len > 0U) {
+                inspect_ndpi(entry, slot);
+            }
             stats_.active_established--;
             entry->state = FlowState::TimeWait;
             stats_.active_time_wait++;
@@ -556,10 +551,10 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
     // Admission for a brand-new flow.
     if (slot.l4_proto == static_cast<uint8_t>(L4Protocol::TCP)) {
         if (slot.tcp_flags.is_syn_only()) {
-            const uint32_t slash24 = extract_slash24_bucket(slot.flow);
-            const auto slash24_it = embryonic_per_slash24_.find(slash24);
+            const uint64_t prefix_key = extract_source_prefix_key(slot.flow);
+            const auto prefix_it = embryonic_per_prefix_.find(prefix_key);
             const uint32_t cur_count =
-                (slash24_it == embryonic_per_slash24_.end()) ? 0U : slash24_it->second;
+                (prefix_it == embryonic_per_prefix_.end()) ? 0U : prefix_it->second;
             if (cur_count >= config_.max_embryonic_per_slash24) {
                 stats_.dropped_embryonic_slash24_cap++;
                 return nullptr;
@@ -576,17 +571,18 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
             entry->initiator_ip = slot.flow.src_ip;
             entry->initiator_port = slot.flow.src_port;
             entry->initiator_ip6 = slot.flow.src_ip6;
-            entry->src_slash24 = slash24;
-            entry->tracks_embryonic_slash24 = true;
+            entry->seen_flow_beginning = true;
+            entry->src_prefix_key = prefix_key;
+            entry->tracks_embryonic_prefix = true;
             entry->created_us = now_us;
             entry->last_seen_us = now_us;
             entry->packet_count = 1;
             entry->byte_count = slot.wirelen;
 
-            if (slash24_it == embryonic_per_slash24_.end()) {
-                embryonic_per_slash24_.emplace(slash24, 1U);
+            if (prefix_it == embryonic_per_prefix_.end()) {
+                embryonic_per_prefix_.emplace(prefix_key, 1U);
             } else {
-                slash24_it->second = cur_count + 1U;
+                prefix_it->second = cur_count + 1U;
             }
             flow_map_.emplace(canonical, entry);
             wheel_link(entry, now_us + config_.embryonic_timeout_us);
@@ -607,6 +603,10 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
         }
         entry->canonical_key = canonical;
         entry->state = FlowState::Established;
+        entry->initiator_ip = slot.flow.src_ip;
+        entry->initiator_port = slot.flow.src_port;
+        entry->initiator_ip6 = slot.flow.src_ip6;
+        entry->seen_flow_beginning = false;
         entry->created_us = now_us;
         entry->last_seen_us = now_us;
         entry->packet_count = 1;
@@ -620,12 +620,11 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
         return entry;
     }
 
-    // Fix A2 #1: UDP uses dedicated udp_pool_ + per-/24 cap, isolated from TCP established_pool_.
     if (slot.l4_proto == static_cast<uint8_t>(L4Protocol::UDP)) {
-        const uint32_t slash24 = extract_slash24_bucket(slot.flow);
-        const auto slash24_it = udp_per_slash24_.find(slash24);
+        const uint64_t prefix_key = extract_source_prefix_key(slot.flow);
+        const auto prefix_it = udp_per_prefix_.find(prefix_key);
         const uint32_t cur_count =
-            (slash24_it == udp_per_slash24_.end()) ? 0U : slash24_it->second;
+            (prefix_it == udp_per_prefix_.end()) ? 0U : prefix_it->second;
         if (cur_count >= config_.max_udp_per_slash24) {
             stats_.dropped_udp_slash24_cap++;
             return nullptr;
@@ -642,17 +641,18 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
         entry->initiator_ip = slot.flow.src_ip;
         entry->initiator_port = slot.flow.src_port;
         entry->initiator_ip6 = slot.flow.src_ip6;
-        entry->src_slash24 = slash24;
-        entry->tracks_udp_slash24 = true;
+        entry->seen_flow_beginning = true;
+        entry->src_prefix_key = prefix_key;
+        entry->tracks_udp_prefix = true;
         entry->created_us = now_us;
         entry->last_seen_us = now_us;
         entry->packet_count = 1;
         entry->byte_count = slot.wirelen;
 
-        if (slash24_it == udp_per_slash24_.end()) {
-            udp_per_slash24_.emplace(slash24, 1U);
+        if (prefix_it == udp_per_prefix_.end()) {
+            udp_per_prefix_.emplace(prefix_key, 1U);
         } else {
-            slash24_it->second = cur_count + 1U;
+            prefix_it->second = cur_count + 1U;
         }
         flow_map_.emplace(canonical, entry);
         wheel_link(entry, now_us + config_.udp_timeout_us);
@@ -662,7 +662,6 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
         return entry;
     }
 
-    // Unknown L3 tunnel protocol kept as an outer L3 flow in its own small pool.
     if (slot.is_unknown_tunnel == 1U) {
         stats_.unknown_tunnel_packets++;
         FlowEntry* entry = alloc_from_pool(PoolKind::TunnelPool);

@@ -48,13 +48,15 @@ public:
     [[nodiscard]] bool is_finalized() const noexcept { return finalized_; }
 
     // Feeds a single L3 datagram slice (l3_data pointing at IPv4/IPv6 header, l3_len <= remaining copy_len,
-    // timestamp in milliseconds) into nDPI for the given flow.
+    // timestamp in milliseconds, packet direction 0=client->server / 1=server->client) into nDPI.
     // Never retains pointers into l3_data after return.
     [[nodiscard]] NdpiInspectResult inspect_packet(ndpi_flow_struct* flow,
                                                    const uint8_t* l3_data,
                                                    uint16_t l3_len,
                                                    uint64_t timestamp_ms,
-                                                   bool giveup_if_unknown) noexcept;
+                                                   bool giveup_if_unknown,
+                                                   uint8_t in_pkt_dir = 0,
+                                                   bool seen_flow_beginning = false) noexcept;
 
     // Returns module-owned static protocol name (caller must NEVER free).
     [[nodiscard]] const char* protocol_name(uint16_t proto_id) const noexcept;

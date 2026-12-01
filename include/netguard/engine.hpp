@@ -13,6 +13,7 @@
 #include "netguard/anomaly_detector.hpp"
 #include "netguard/flow_table.hpp"
 #include "netguard/frag_reassembler.hpp"
+#include "netguard/latency_hist.hpp"
 #include "netguard/ndpi_wrapper.hpp"
 #include "netguard/packet_slot.hpp"
 #include "netguard/siphash.hpp"
@@ -29,6 +30,9 @@ struct EngineConfig {
     std::size_t slots_per_worker = 512;    // Must be power of 2 >= 4
     std::size_t alert_queue_capacity = 256; // Must be power of 2 >= 2 (per-worker alert SPSC)
     bool enable_ndpi = true;               // Per-worker pinned nDPI 4.14 deep packet inspection
+
+    // M4 P99 latency sampling stride inside worker loop: 1 = every packet, N = 1 in N, 0 = disabled.
+    uint32_t latency_sample_stride = 1;
 
     FlowTableConfig flow_config{};
     FragReassemblerConfig frag_config{};
@@ -48,33 +52,47 @@ struct WorkerSummary {
     FlowTableStats flow_stats{};
     AnomalyStats anomaly_stats{};
     AlertAggregatorStats alert_agg_stats{};
+    uint64_t latency_samples = 0;
+    uint64_t latency_p99_us = 0;
+    uint64_t latency_max_us = 0;
 };
 
 struct EngineSummary {
     std::size_t ndpi_flow_struct_size = 0;
     uint64_t total_read_packets = 0;
+    uint64_t total_wire_bytes = 0;
     uint64_t non_ip_skipped = 0;
     uint64_t truncated_packets = 0;
     uint64_t total_dispatched = 0;
     uint64_t total_processed = 0;
     uint64_t total_dropped = 0;
     uint64_t total_dropped_alerts = 0;
+
+    // Merged per-packet worker processing latency metrics (M4)
+    uint64_t latency_samples = 0;
+    uint64_t latency_min_us = 0;
+    double latency_mean_us = 0.0;
+    uint64_t latency_p50_us = 0;
+    uint64_t latency_p95_us = 0;
+    uint64_t latency_p99_us = 0;
+    uint64_t latency_max_us = 0;
+
     ReassemblyStats reassembly_stats{};
     AlertSinkStats alert_sink_stats{};
     std::vector<AlertEvent> retained_alerts;
     std::vector<WorkerSummary> workers;
 };
 
-// Multi-threaded symmetric-hash DPI engine (M1-M3):
+// Multi-threaded symmetric-hash DPI engine (M1-M4):
 // - Reader exclusively owns RawPacket and single-threaded FragReassembler.
 // - Zero-heap-alloc offset parser strips Ethernet/VLAN/QinQ/MPLS/PPPoE before reassembly & hashing.
 // - Direct-to-slot writes copy only copy_len bytes (zero 2KB memset, zero staging copy).
 // - Ownership passes across per-worker dual SPSC index queues (free_queue -> work_queue -> free_queue).
 // - Each worker exclusively owns one finalized NdpiModule, one FlowTable, one AnomalyDetector,
-//   one producer-side sliding-window AlertAggregator, and one SpscQueue<AlertEvent>.
+//   one producer-side sliding-window AlertAggregator, one LatencyHistogram, and one SpscQueue<AlertEvent>.
 // - Single dedicated AlertSink thread consumes all per-worker alert SPSC queues (never touches FlowTable).
 // - Strict shutdown order: Workers drain & flush -> Workers join -> AlertSink drains & joins ->
-//   Reader close() -> FlowTables destroy (ndpi_free_flow) -> NdpiModules exit.
+//   Reader close() -> FlowTables destroy -> NdpiModules exit.
 class DpiEngine {
 public:
     explicit DpiEngine(const EngineConfig& config = EngineConfig{});
@@ -102,12 +120,13 @@ private:
         SpscQueue<AlertEvent> alert_queue;
 
         // C++ destroys members in REVERSE declaration order:
-        // ndpi_module MUST precede flow_table so FlowTable::~FlowTable() calls
-        // ndpi_free_flow() on every remaining flow BEFORE NdpiModule::~NdpiModule() exits nDPI.
+        // ndpi_module MUST precede flow_table so FlowTable::~FlowTable() frees every
+        // remaining ndpi_flow_struct* BEFORE NdpiModule::~NdpiModule() exits nDPI.
         std::unique_ptr<NdpiModule> ndpi_module;
         FlowTable flow_table;
         AlertAggregator alert_aggregator;
         AnomalyDetector anomaly_detector;
+        LatencyHistogram latency_hist;
 
         alignas(64) std::atomic<bool> stop_requested{false};
         alignas(64) uint64_t reader_dropped_packets = 0;

@@ -41,6 +41,16 @@ struct SymmetricFlowHash {
 
 [[nodiscard]] uint64_t symmetric_flow_hash64(const FlowKey& key) noexcept;
 [[nodiscard]] uint64_t symmetric_flow_hash64(const FlowKey& key, const SipHashKey& seed) noexcept;
+
+// Prefix bucketing key:
+// - IPv4 (addr_family == 4): top 24 bits (src_ip & 0xFFFFFF00U), bit 63 = 0.
+// - IPv6 (addr_family == 6): top 48 bits (src_ip6[0..5]), bit 63 = 1 (never collides with IPv4).
+inline constexpr uint64_t kIpv6PrefixTagBit = (1ULL << 63);
+[[nodiscard]] uint64_t extract_source_prefix_key(const FlowKey& flow) noexcept;
+
 [[nodiscard]] std::string format_ipv4_host_order(uint32_t ip_host_order);
+[[nodiscard]] std::string format_ipv6(const std::array<uint8_t, 16>& ip6);
+[[nodiscard]] std::string format_prefix_key(uint64_t prefix_key, uint8_t addr_family);
+[[nodiscard]] bool parse_ipv4_slash24(const std::string& text, uint64_t& out_prefix_key) noexcept;
 
 }  // namespace netguard
