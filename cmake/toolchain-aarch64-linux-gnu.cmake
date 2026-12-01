@@ -1,4 +1,4 @@
-# CMake cross-compilation toolchain for RK3588 ARM64 (aarch64-linux-gnu)
+# CMake cross-compilation toolchain for ARM64 Linux (aarch64-linux-gnu)
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)
 

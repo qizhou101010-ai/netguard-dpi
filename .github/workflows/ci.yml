@@ -127,7 +127,7 @@ jobs:
         run: ctest --test-dir build-tsan --output-on-failure -V
 
   arm64-spsc:
-    name: RK3588 ARM64 Cross-Compile & SPSC Stress
+    name: ARM64 (aarch64) Cross-Compile & SPSC Stress (QEMU)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout

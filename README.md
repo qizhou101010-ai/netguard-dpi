@@ -1,6 +1,6 @@
 # NetGuard-DPI
 
-High-performance Linux C++17 multi-threaded Deep Packet Inspection (DPI) and traffic anomaly detection engine, built on top of [PcapPlusPlus v24.09](https://github.com/seladb/PcapPlusPlus) and pinned [nDPI 4.14](https://github.com/ntop/nDPI), targeting both x86_64 Ubuntu and **RK3588 ARM64 Linux**.
+High-performance Linux C++17 multi-threaded Deep Packet Inspection (DPI) and traffic anomaly detection engine, built on top of [PcapPlusPlus v24.09](https://github.com/seladb/PcapPlusPlus) and pinned [nDPI 4.14](https://github.com/ntop/nDPI), targeting x86_64 Linux with **ARM64 (`aarch64`) cross-compilation & weak-memory verification**.
 
 ## Milestones
 
@@ -10,11 +10,12 @@ High-performance Linux C++17 multi-threaded Deep Packet Inspection (DPI) and tra
 - **M3 + Hardening (Done)**:
   - **Per-Worker Pinned `nDPI 4.14` (`NdpiModule`)**: exclusive finalized module per worker, explicit `in_pkt_dir` (C2S/S2C) via `ndpi_flow_input_info`, lazy allocation ONLY on payload-bearing flows (0 allocation on spoofed `Embryonic` SYN floods), short-lived TCP `FIN`-piggybacked & half-close `TimeWait` classification, immediate `ndpi_free_flow()` upon classification + unified `unlink_and_release()` fallback.
   - **Hardened `AnomalyDetector` & `AlertAggregator`**: pre-allocated open-addressing `FixedHashTable` with bounded O(1) clock-hand eviction (zero hot-path `new`), aggregator overflow folding into shard-level key `0` shielding the SPSC queue under spoofed-prefix floods, pool-full victim separation, SYN retransmit dedup, true IPv6 `/48` prefix + 16-byte IPv6 JSONL output, DNS entropy-gated detection + 23-byte sliced-subdomain cumulative tracking + `QR=1` TXT/NULL/CNAME response inspection + segmented TCP DNS reassembly, vertical + horizontal port/host sweep detection with 1-hit priority eviction + FIN/NULL/XMAS stealth scans.
-- **M4 (Current)**:
-  - Per-worker zero-alloc `LatencyHistogram` (P50 / P95 / P99 / Max microseconds) + exact wire-byte Gbps + `--summary-json` output.
+- **M4 (Done)**:
+  - Per-worker zero-alloc `LatencyHistogram` (P50 / P95 / P99 / Max microseconds) + strict processed-only `engine_pps` / `engine_gbps` / `drop_rate_pct` + `--summary-json` output.
   - Production false-positive controls: `--dns-allowlist` (CDN/enterprise suffix allowlist) & `--syn-trusted-net` (NAT egress `/24` policy).
+  - Hardened flow-table edge cases: bounded monotonic forward-clock jump guard (prevents future-timestamp wheel poisoning), immediate pool release on Established `RST` (no 10s `TimeWait` bloat), and deferred embryonic promotion retry after pool recovery.
   - Reproducible M4 toolkit: `scripts/generate_synth_pcap.py` (1M-packet synthetic PCAP), `scripts/run_bench_matrix.sh` (1/2/4/8 workers × nDPI on/off × cold/warm page cache + RSS), `scripts/eval_recall_fpr.py` (idempotent Recall/FPR/Precision JSON+CSV evaluator), `scripts/profile_perf.sh` (`perf` FlameGraph & `perf c2c`).
-  - **RK3588 ARM64 Cross-Verification**: `cmake/toolchain-aarch64-linux-gnu.cmake` + standalone `tests/spsc_arm64_stress.cpp` verified in CI Job 3 (`aarch64-linux-gnu-g++` + `qemu-aarch64`) and ready to `scp` onto physical RK3588 hardware.
+  - **ARM64 (`aarch64`) Cross-Verification**: `cmake/toolchain-aarch64-linux-gnu.cmake` + standalone `tests/spsc_arm64_stress.cpp` verified in CI Job 3 (`aarch64-linux-gnu-g++ -static` + `qemu-aarch64`, 500k messages zero tearing/reordering).
 
 ## Build & Test (Docker Ubuntu 24.04)
 
@@ -63,9 +64,8 @@ python3 scripts/eval_recall_fpr.py \
   --ground-truth-csv gt.csv \
   --summary-json summary.json
 
-# Cross-compile standalone SPSC weak-memory stress binary for RK3588 ARM64
+# Cross-compile standalone SPSC weak-memory stress binary for ARM64 (aarch64) & run under QEMU
 aarch64-linux-gnu-g++ -std=c++17 -O2 -pthread -static -Iinclude \
   tests/spsc_arm64_stress.cpp -o netguard_spsc_arm64_stress
-# Copy to RK3588 and run 20 rounds:
-# scp netguard_spsc_arm64_stress user@rk3588:~ && ssh user@rk3588 './netguard_spsc_arm64_stress --rounds 20 --items 500000'
+qemu-aarch64 ./netguard_spsc_arm64_stress --rounds 10 --items 200000
 ```

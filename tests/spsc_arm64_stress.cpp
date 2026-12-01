@@ -1,10 +1,10 @@
-// Standalone zero-external-dependency ARM64 / RK3588 SPSC weak-memory-ordering stress test.
+// Standalone zero-external-dependency ARM64 (aarch64) SPSC weak-memory-ordering stress test.
 // Directly tests netguard::SpscQueue<T> (release/acquire + 64B cache-line separation).
-// Cross-compile for RK3588:
+// Cross-compile for aarch64 Linux:
 //   aarch64-linux-gnu-g++ -std=c++17 -O2 -pthread -static -Iinclude \
 //     tests/spsc_arm64_stress.cpp -o netguard_spsc_arm64_stress
-// Run on RK3588 board (Debian 11 ARM64):
-//   ./netguard_spsc_arm64_stress --rounds 20 --items 500000
+// Run under qemu-aarch64 (or any native ARM64 Linux host):
+//   qemu-aarch64 ./netguard_spsc_arm64_stress --rounds 10 --items 200000
 
 #include <atomic>
 #include <chrono>
