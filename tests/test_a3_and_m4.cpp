@@ -478,5 +478,130 @@ TEST(GrokA3AndM4Test, LatencyHistogramPercentilesAndTrustedNatSynThreshold) {
     EXPECT_EQ(det.stats().syn_flood_hits, 0U);
 }
 
+// Grok A4 #1: Single anomalous future timestamp must not pin current_now_us_ or freeze timing-wheel expiry.
+TEST(GrokA3AndM4Test, ForwardClockJumpRejectedWithoutPoisoningTimingWheel) {
+    const SipHashKey sip_key{0x3333ULL, 0x4444ULL};
+    FlowTableConfig cfg;
+    cfg.max_embryonic_flows = 4;
+    cfg.embryonic_timeout_us = 2'000'000ULL;
+    cfg.max_clock_forward_jump_us = 60'000'000ULL;  // 60s upper bound
+    FlowTable table(cfg, sip_key, nullptr);
+
+    // 1. Normal SYN at t = 1s -> creates embryonic flow expiring at t = 3s.
+    auto syn1 = build_tcp_pkt("10.1.0.10", "10.2.0.10", 30001, 80, 100, 0,
+                              true, false, false, false, false, {}, 1'000'000ULL);
+    ASSERT_NE(table.on_packet(to_slot(syn1, sip_key)), nullptr);
+    EXPECT_EQ(table.current_now_us(), 1'000'000ULL);
+    EXPECT_EQ(table.stats().active_embryonic, 1U);
+
+    // 2. Malicious/corrupted future timestamp (+10,000s) -> rejected without advancing watermark!
+    auto future_syn = build_tcp_pkt("10.1.0.11", "10.2.0.10", 30002, 80, 200, 0,
+                                    true, false, false, false, false, {}, 10'001'000'000ULL);
+    ASSERT_NE(table.on_packet(to_slot(future_syn, sip_key)), nullptr);
+    EXPECT_EQ(table.stats().clock_forward_jumps, 1U);
+    EXPECT_EQ(table.stats().clock_regressions, 0U);
+    EXPECT_EQ(table.current_now_us(), 1'000'000ULL);
+
+    // 3. Subsequent normal packet at t = 3.5s -> timing wheel advances cleanly and expires BOTH flows!
+    auto normal_syn = build_tcp_pkt("10.1.0.12", "10.2.0.10", 30003, 80, 300, 0,
+                                    true, false, false, false, false, {}, 3'500'000ULL);
+    ASSERT_NE(table.on_packet(to_slot(normal_syn, sip_key)), nullptr);
+    EXPECT_EQ(table.stats().clock_regressions, 0U);
+    EXPECT_EQ(table.current_now_us(), 3'500'000ULL);
+    EXPECT_EQ(table.stats().expired_embryonic, 2U);
+    EXPECT_EQ(table.stats().active_embryonic, 1U);
+}
+
+// Grok A4 #2: RST on an Established TCP flow releases immediately back to established_pool_ (no 10s TimeWait).
+TEST(GrokA3AndM4Test, EstablishedRstReleasesImmediatelyWithoutEnteringTimeWait) {
+    const SipHashKey sip_key{0x5555ULL, 0x6666ULL};
+    FlowTableConfig cfg;
+    cfg.max_embryonic_flows = 16;
+    cfg.max_established_flows = 8;
+    cfg.time_wait_us = 10'000'000ULL;
+    FlowTable table(cfg, sip_key, nullptr);
+
+    // 100 rapid handshakes + RST inside 1 second against an 8-slot established pool:
+    // If RST entered 10s TimeWait, slot 9 would fail with dropped_promotion_pool_full!
+    for (uint32_t i = 0; i < 100; ++i) {
+        const uint16_t sport = static_cast<uint16_t>(40000 + i);
+        const uint64_t t = 1'000'000ULL + i * 5'000ULL;
+        auto syn = build_tcp_pkt("10.5.0.1", "10.6.0.1", sport, 443, 100, 0,
+                                 true, false, false, false, false, {}, t);
+        auto synack = build_tcp_pkt("10.6.0.1", "10.5.0.1", 443, sport, 200, 101,
+                                    true, true, false, false, false, {}, t + 1'000ULL);
+        PacketSlot rst_slot = to_slot(syn, sip_key);
+        rst_slot.timestamp_us = t + 2'000ULL;
+        rst_slot.tcp_flags.syn = 0;
+        rst_slot.tcp_flags.rst = 1;
+
+        ASSERT_NE(table.on_packet(to_slot(syn, sip_key)), nullptr);
+        FlowEntry* est = table.on_packet(to_slot(synack, sip_key));
+        ASSERT_NE(est, nullptr);
+        ASSERT_EQ(est->state, FlowState::Established);
+        EXPECT_EQ(table.on_packet(rst_slot), nullptr);
+    }
+
+    EXPECT_EQ(table.stats().closed_established_rst, 100U);
+    EXPECT_EQ(table.stats().active_time_wait, 0U);
+    EXPECT_EQ(table.stats().entered_time_wait, 0U);
+    EXPECT_EQ(table.stats().dropped_promotion_pool_full, 0U);
+    EXPECT_EQ(table.established_pool_free(), 8U);
+}
+
+// Grok A4 #3: Embryonic flow deferred when established_pool_ is full retries promotion on later packets.
+TEST(GrokA3AndM4Test, EmbryonicRetriesPromotionAndClassifiesAfterEstablishedPoolFrees) {
+    NdpiModule mod;
+    const SipHashKey sip_key{0x7777ULL, 0x8888ULL};
+    FlowTableConfig cfg;
+    cfg.max_embryonic_flows = 8;
+    cfg.max_established_flows = 1;  // Single slot to force transient promotion contention
+    FlowTable table(cfg, sip_key, &mod);
+
+    // 1. Flow A occupies the sole established slot.
+    auto a_syn = build_tcp_pkt("10.7.0.1", "10.8.0.1", 41001, 80, 100, 0,
+                               true, false, false, false, false, {}, 1'000'000ULL);
+    auto a_synack = build_tcp_pkt("10.8.0.1", "10.7.0.1", 80, 41001, 200, 101,
+                                  true, true, false, false, false, {}, 1'010'000ULL);
+    ASSERT_NE(table.on_packet(to_slot(a_syn, sip_key)), nullptr);
+    FlowEntry* a_est = table.on_packet(to_slot(a_synack, sip_key));
+    ASSERT_NE(a_est, nullptr);
+    ASSERT_EQ(a_est->state, FlowState::Established);
+    EXPECT_EQ(table.established_pool_free(), 0U);
+
+    // 2. Flow B completes SYN + SYN-ACK while established pool is full -> stays Embryonic with saw_reverse_syn_ack=true.
+    auto b_syn = build_tcp_pkt("10.7.0.2", "10.8.0.2", 41002, 80, 100, 0,
+                               true, false, false, false, false, {}, 1'020'000ULL);
+    auto b_synack = build_tcp_pkt("10.8.0.2", "10.7.0.2", 80, 41002, 200, 101,
+                                  true, true, false, false, false, {}, 1'030'000ULL);
+    ASSERT_NE(table.on_packet(to_slot(b_syn, sip_key)), nullptr);
+    FlowEntry* b_deferred = table.on_packet(to_slot(b_synack, sip_key));
+    ASSERT_NE(b_deferred, nullptr);
+    EXPECT_EQ(b_deferred->state, FlowState::Embryonic);
+    EXPECT_TRUE(b_deferred->saw_reverse_syn_ack);
+    EXPECT_EQ(table.stats().dropped_promotion_pool_full, 1U);
+
+    // 3. Flow A closes via RST -> established pool immediately frees up.
+    PacketSlot a_rst = to_slot(a_syn, sip_key);
+    a_rst.timestamp_us = 1'040'000ULL;
+    a_rst.tcp_flags.syn = 0;
+    a_rst.tcp_flags.rst = 1;
+    EXPECT_EQ(table.on_packet(a_rst), nullptr);
+    EXPECT_EQ(table.established_pool_free(), 1U);
+
+    // 4. Flow B sends subsequent HTTP GET packet (ACK+PSH, no SYN-ACK retransmit) ->
+    //    retries promotion into Established AND immediately classifies HTTP Host!
+    const std::string req = "GET /recover HTTP/1.1\r\nHost: retry.promo.test\r\n\r\n";
+    std::vector<uint8_t> req_bytes(req.begin(), req.end());
+    auto b_get = build_tcp_pkt("10.7.0.2", "10.8.0.2", 41002, 80, 101, 201,
+                               false, true, false, true, false, req_bytes, 1'050'000ULL);
+    FlowEntry* b_promoted = table.on_packet(to_slot(b_get, sip_key));
+    ASSERT_NE(b_promoted, nullptr);
+    EXPECT_EQ(b_promoted->state, FlowState::Established);
+    EXPECT_EQ(table.stats().promoted_to_established, 2U);
+    EXPECT_TRUE(NdpiModule::is_http_proto(b_promoted->ndpi_master_proto, b_promoted->ndpi_app_proto));
+    EXPECT_STREQ(b_promoted->http_host.data(), "retry.promo.test");
+}
+
 }  // namespace
 }  // namespace netguard

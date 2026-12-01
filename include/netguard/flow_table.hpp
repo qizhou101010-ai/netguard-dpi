@@ -33,6 +33,7 @@ enum class ReleaseReason : uint8_t {
     Timeout = 0,
     EmbryonicClosed = 1,
     Shutdown = 2,
+    EstablishedReset = 3,
 };
 
 struct FlowEntry {
@@ -46,6 +47,7 @@ struct FlowEntry {
     uint16_t initiator_port = 0;
     std::array<uint8_t, 16> initiator_ip6{};
     bool seen_flow_beginning = false;
+    bool saw_reverse_syn_ack = false;  // Grok A4 #3: allows deferred promotion retry after pool frees
 
     // Unified prefix key: IPv4 /24 or IPv6 /48 (top 6 bytes + tag bit, Grok A3 #1).
     uint64_t src_prefix_key = 0;
@@ -93,6 +95,8 @@ struct FlowTableConfig {
     uint64_t udp_timeout_us = 15'000'000ULL;          // 15s
     uint64_t tunnel_timeout_us = 15'000'000ULL;       // 15s
     uint64_t time_wait_us = 10'000'000ULL;            // 10s
+    // Grok A4 #1: upper bound on single-step forward timestamp jump to prevent clock poisoning (0 = disable).
+    uint64_t max_clock_forward_jump_us = 60'000'000ULL;  // 60s
 
     // Strict DPI admission: require SYN to create TCP flows (blocks naked-ACK pool exhaustion).
     bool allow_midstream_tcp = false;
@@ -114,6 +118,7 @@ struct FlowTableStats {
     uint64_t created_tunnel = 0;
     uint64_t promoted_to_established = 0;
     uint64_t entered_time_wait = 0;
+    uint64_t closed_established_rst = 0;
     uint64_t packets_in_time_wait = 0;
 
     uint64_t dropped_embryonic_pool_full = 0;
@@ -139,6 +144,7 @@ struct FlowTableStats {
     uint64_t released_on_shutdown = 0;
 
     uint64_t clock_regressions = 0;
+    uint64_t clock_forward_jumps = 0;
     uint64_t wheel_nodes_scanned = 0;
 
     // M3/A3 nDPI lifecycle & fast-path telemetry

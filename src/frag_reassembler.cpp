@@ -257,6 +257,12 @@ uint64_t FragReassembler::advance_clock(uint64_t now_us) {
         return 0;
     }
 
+    if (config_.max_clock_forward_jump_us > 0ULL &&
+        (now_us - current_now_us_) > config_.max_clock_forward_jump_us) {
+        stats_.clock_forward_jumps++;
+        return 0;
+    }
+
     current_now_us_ = now_us;
     const uint64_t target_tick = now_us / kUsPerSec;
     const uint64_t delta_ticks = target_tick - last_tick_sec_;

@@ -36,16 +36,18 @@ run_one() {
     extra_flags+=("--no-ndpi")
   fi
 
+  local actual_cache_mode="$cache_mode"
   if [[ "$cache_mode" == "cold" ]]; then
     if [[ "$(id -u)" -eq 0 ]] && [[ -w /proc/sys/vm/drop_caches ]]; then
       sync
       echo 3 > /proc/sys/vm/drop_caches
     else
       echo "[WARN] Not root or no /proc/sys/vm/drop_caches access; labeling cache as unpurged_cold" >&2
+      actual_cache_mode="unpurged_cold"
     fi
   fi
 
-  local tag="w${workers}_ndpi-${ndpi_mode}_${cache_mode}"
+  local tag="w${workers}_ndpi-${ndpi_mode}_${actual_cache_mode}"
   local sjson="$OUT_DIR/${tag}.json"
   local tlog="$OUT_DIR/${tag}.time"
 
@@ -61,7 +63,7 @@ run_one() {
   rss_kb="$(awk -F': ' '/Maximum resident set size/ {print $2}' "$tlog" | tr -d ' ')"
   rss_kb="${rss_kb:-0}"
 
-  python3 - "$sjson" "$workers" "$ndpi_mode" "$cache_mode" "$rss_kb" >> "$CSV" <<'PY'
+  python3 - "$sjson" "$workers" "$ndpi_mode" "$actual_cache_mode" "$rss_kb" >> "$CSV" <<'PY'
 import json, sys
 sjson, w, ndpi, cache, rss = sys.argv[1:6]
 d = json.load(open(sjson))

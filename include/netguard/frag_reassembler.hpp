@@ -36,6 +36,7 @@ struct FragReassemblerConfig {
     std::size_t max_bytes_per_key = 65535;
     std::size_t max_pending_entries = 1024;
     uint64_t timeout_us = 2'000'000ULL;  // 2s hard cap
+    uint64_t max_clock_forward_jump_us = 60'000'000ULL;  // 60s forward-jump guard (Grok A4 #1)
 };
 
 struct ReassemblyStats {
@@ -46,6 +47,7 @@ struct ReassemblyStats {
     uint64_t reassembly_timeout_expired = 0;
     uint64_t reassembly_cap_exceeded = 0;
     uint64_t clock_regressions = 0;
+    uint64_t clock_forward_jumps = 0;
 };
 
 enum class FragResult : uint8_t {

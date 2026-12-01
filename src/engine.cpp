@@ -234,9 +234,19 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
     bool reader_has_ts = false;
     uint64_t reader_max_ts_us = 0;
 
+    const uint64_t max_fwd_jump_us = config_.flow_config.max_clock_forward_jump_us;
     auto publish_clock = [&](uint64_t ts_us) {
-        if (!reader_has_ts || ts_us > reader_max_ts_us) {
+        if (!reader_has_ts) {
             reader_has_ts = true;
+            reader_max_ts_us = ts_us;
+            published_clock_us_.store(reader_max_ts_us, std::memory_order_release);
+            return;
+        }
+        if (ts_us > reader_max_ts_us) {
+            // Fix Grok A4 #1: do not let a single future timestamp poison the shared reader clock.
+            if (max_fwd_jump_us > 0ULL && (ts_us - reader_max_ts_us) > max_fwd_jump_us) {
+                return;
+            }
             reader_max_ts_us = ts_us;
             published_clock_us_.store(reader_max_ts_us, std::memory_order_release);
         }

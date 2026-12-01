@@ -242,6 +242,8 @@ void FlowTable::unlink_and_release(FlowEntry* entry, ReleaseReason reason) {
             stats_.active_established--;
             if (reason == ReleaseReason::Timeout) {
                 stats_.expired_established++;
+            } else if (reason == ReleaseReason::EstablishedReset) {
+                stats_.closed_established_rst++;
             }
             break;
         case FlowState::TimeWait:
@@ -391,6 +393,14 @@ uint64_t FlowTable::advance_clock(uint64_t now_us) {
         return 0;
     }
 
+    // Fix Grok A4 #1: reject anomalous future timestamp leaps so one malformed packet
+    // cannot pin current_now_us_ in the future and permanently freeze timing-wheel expiration.
+    if (config_.max_clock_forward_jump_us > 0ULL &&
+        (now_us - current_now_us_) > config_.max_clock_forward_jump_us) {
+        stats_.clock_forward_jumps++;
+        return 0;
+    }
+
     current_now_us_ = now_us;
     const uint64_t target_tick = now_us / kUsPerSec;
     const uint64_t delta_ticks = target_tick - last_tick_sec_;
@@ -520,6 +530,11 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
                 slot.tcp_flags.ack == 1U &&
                 is_reverse_direction(slot, entry);
             if (is_reverse_syn_ack) {
+                entry->saw_reverse_syn_ack = true;
+            }
+            // Fix Grok A4 #3: retry promotion on subsequent packets once reverse SYN-ACK was seen,
+            // so flows deferred when established_pool_ was temporarily full recover as slots free up.
+            if (entry->saw_reverse_syn_ack) {
                 FlowEntry* promoted = promote_embryonic(entry, now_us);
                 if (promoted != nullptr && promoted->state == FlowState::Established) {
                     inspect_ndpi(promoted, slot);
@@ -530,9 +545,15 @@ FlowEntry* FlowTable::on_packet(const PacketSlot& slot) {
         }
 
         // Established TCP flow
-        if (is_close) {
+        if (is_tcp && slot.tcp_flags.rst == 1U) {
+            // Fix Grok A4 #2: RST has no half-close payload; release immediately back to established_pool_
+            // so RST bursts cannot exhaust the pool with 10s TimeWait entries.
+            unlink_and_release(entry, ReleaseReason::EstablishedReset);
+            return nullptr;
+        }
+        if (is_tcp && slot.tcp_flags.fin == 1U) {
             // Fix Grok A3 #2: inspect payload piggybacked on FIN BEFORE transitioning to TimeWait!
-            if (slot.tcp_flags.fin == 1U && !entry->ndpi_classified && slot.payload_len > 0U) {
+            if (!entry->ndpi_classified && slot.payload_len > 0U) {
                 inspect_ndpi(entry, slot);
             }
             stats_.active_established--;
