@@ -1,0 +1,18 @@
+# started on Tue Dec  1 19:01:43 2026
+
+
+ Performance counter stats for './build-perf/netguard_dpi --pcap /tmp/synth_1m.pcap --workers 4 --latency-stride 64':
+
+     6,173,769,321      cycles                                                      
+    14,202,178,741      instructions              #    2.30  insn per cycle         
+        44,390,759      cache-references                                            
+         9,998,089      cache-misses              #   22.523 % of all cache refs    
+   <not supported>      L1-dcache-load-misses                                       
+   <not supported>      LLC-load-misses                                             
+
+       0.349117876 seconds time elapsed
+
+       1.240321000 seconds user
+       0.428032000 seconds sys
+
+

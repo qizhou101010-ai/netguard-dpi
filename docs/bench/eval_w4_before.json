@@ -1,0 +1,54 @@
+{
+  "dataset": "Synthetic-Controlled-FP1-FP2-W4",
+  "pcap": "labeled_fp_eval_w4.pcap",
+  "engine": {
+    "workers": 4,
+    "ndpi": "4.14",
+    "max_pkts": 16,
+    "commit": "52e4166"
+  },
+  "cache": "unknown",
+  "rules": {
+    "DNS_TUNNELING": {
+      "tp": 10,
+      "fp": 8,
+      "fn": 0,
+      "tn": 18,
+      "recall": 1.0,
+      "fpr": 0.307692,
+      "precision": 0.555556
+    },
+    "PORT_SCAN": {
+      "tp": 8,
+      "fp": 0,
+      "fn": 0,
+      "tn": 10,
+      "recall": 1.0,
+      "fpr": 0.0,
+      "precision": 1.0
+    },
+    "SYN_FLOOD": {
+      "tp": 6,
+      "fp": 1,
+      "fn": 0,
+      "tn": 16,
+      "recall": 1.0,
+      "fpr": 0.058824,
+      "precision": 0.857143
+    }
+  },
+  "excluded": {
+    "truncated_packets": 0,
+    "ndpi_unknown_no_return_path": 0
+  },
+  "alerts": {
+    "edge_lines": 78,
+    "summary_lines": 63,
+    "dedup_edge_events": 33,
+    "dropped_alerts_queue_full": 0
+  },
+  "meta": {
+    "alerts_jsonl_sha256": "a2117f31b43af2bfdc89e3c5c4ce890ec2057a82f2cde5c567cba0ca50579f53",
+    "ground_truth_csv_sha256": "78134a4b7ea9eee86acc49f78e841d974f3e1e5df00fa2b5bd22b4eddf637a02"
+  }
+}
