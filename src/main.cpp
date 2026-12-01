@@ -128,12 +128,18 @@ int main(int argc, char** argv) {
             elapsed_sec > 0.0 ? static_cast<double>(summary.total_read_packets) / elapsed_sec : 0.0;
 
         std::cout << std::fixed << std::setprecision(2)
-                  << "=== NetGuard-DPI M2 Multi-Worker Summary ===\n"
+                  << "=== NetGuard-DPI M2.5 Multi-Worker Summary ===\n"
                   << "File:              " << pcap_path << "\n"
                   << "Workers / Slots:   " << cfg.num_workers << " / " << cfg.slots_per_worker << "\n"
                   << "Read / Dispatched: " << summary.total_read_packets << " / " << summary.total_dispatched << "\n"
                   << "Processed / Drop:  " << summary.total_processed << " / " << summary.total_dropped << "\n"
-                  << "Non-IPv4 / Trunc:  " << summary.non_ipv4_skipped << " / " << summary.truncated_packets << "\n"
+                  << "Non-IP / Trunc:    " << summary.non_ip_skipped << " / " << summary.truncated_packets << "\n"
+                  << "Frags / Reasm OK:  " << summary.reassembly_stats.fragments_received
+                  << " / " << summary.reassembly_stats.reassembled_ok
+                  << " (ovlp=" << summary.reassembly_stats.overlap_dropped
+                  << " tiny=" << summary.reassembly_stats.tiny_first_fragment_seen
+                  << " cap=" << summary.reassembly_stats.reassembly_cap_exceeded
+                  << " exp=" << summary.reassembly_stats.reassembly_timeout_expired << ")\n"
                   << "Elapsed (ms):      " << elapsed_sec * 1000.0 << " (" << pps << " pps)\n";
 
         for (const auto& w : summary.workers) {
@@ -142,9 +148,11 @@ int main(int argc, char** argv) {
                       << " slots_ret=" << w.slots_returned
                       << " est=" << w.flow_stats.active_established
                       << " emb=" << w.flow_stats.active_embryonic
+                      << " udp=" << w.flow_stats.active_udp
                       << " tw=" << w.flow_stats.active_time_wait
                       << " prom=" << w.flow_stats.promoted_to_established
-                      << " exp_emb=" << w.flow_stats.expired_embryonic
+                      << " icmp_hit=" << w.flow_stats.icmp_inner_hit
+                      << " icmp_miss=" << w.flow_stats.icmp_inner_miss
                       << " clk_reg=" << w.flow_stats.clock_regressions << "\n";
         }
     } catch (const std::exception& ex) {

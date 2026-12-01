@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -8,9 +9,9 @@
 
 namespace netguard {
 
-// Canonical L3/L4 5-tuple key.
-// Stored in host byte order for IPv4 addresses and L4 ports.
-// addr_family defaults to 4 (IPv4) so IPv4/IPv6 never collide in the same key space.
+// Canonical L3/L4 5-tuple key supporting both IPv4 (addr_family == 4) and IPv6 (addr_family == 6).
+// Stored in host byte order for IPv4 addresses and L4 ports; network byte order for 16-byte IPv6 addresses.
+// Aggregate initialization FlowKey{src_ip, dst_ip, src_port, dst_port, protocol} remains valid in C++17.
 struct FlowKey {
     uint32_t src_ip = 0;
     uint32_t dst_ip = 0;
@@ -18,6 +19,8 @@ struct FlowKey {
     uint16_t dst_port = 0;
     uint8_t protocol = 0;     // IPPROTO_TCP (6), IPPROTO_UDP (17), IPPROTO_ICMP (1), etc.
     uint8_t addr_family = 4;  // 4 = IPv4, 6 = IPv6
+    std::array<uint8_t, 16> src_ip6{};
+    std::array<uint8_t, 16> dst_ip6{};
 
     // Returns a direction-invariant canonical key so A->B and B->A map identically.
     [[nodiscard]] FlowKey canonical() const noexcept;

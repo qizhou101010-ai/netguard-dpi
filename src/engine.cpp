@@ -1,21 +1,13 @@
 #include "netguard/engine.hpp"
 
-#include <arpa/inet.h>
-
-#include <algorithm>
 #include <cassert>
 #include <chrono>
-#include <cstring>
 #include <stdexcept>
 
-#include <IPv4Layer.h>
-#include <IcmpLayer.h>
-#include <Packet.h>
 #include <PcapFileDevice.h>
 #include <RawPacket.h>
-#include <TcpLayer.h>
-#include <UdpLayer.h>
-#include <VlanLayer.h>
+
+#include "netguard/packet_parser.hpp"
 
 namespace netguard {
 
@@ -23,6 +15,12 @@ namespace {
 
 bool is_power_of_two(std::size_t n) noexcept {
     return n > 0 && (n & (n - 1)) == 0;
+}
+
+uint64_t raw_packet_timestamp_us(const pcpp::RawPacket& raw_packet) noexcept {
+    const timespec ts = raw_packet.getPacketTimeStamp();
+    return static_cast<uint64_t>(ts.tv_sec) * 1'000'000ULL +
+           static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
 }
 
 }  // namespace
@@ -50,122 +48,19 @@ DpiEngine::~DpiEngine() {
     }
 }
 
-void DpiEngine::decode_to_slot(pcpp::RawPacket& raw_packet,
+void DpiEngine::decode_to_slot(const pcpp::RawPacket& raw_packet,
                                const SipHashKey& sip_key,
                                PacketSlot& out_slot) {
-    out_slot = PacketSlot{};
-
-    const timespec ts = raw_packet.getPacketTimeStamp();
-    out_slot.timestamp_us =
-        static_cast<uint64_t>(ts.tv_sec) * 1'000'000ULL +
-        static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
-
+    const uint64_t ts_us = raw_packet_timestamp_us(raw_packet);
     const int raw_len = raw_packet.getRawDataLen();
     const int frame_len = raw_packet.getFrameLength();
-    out_slot.caplen = raw_len > 0 ? static_cast<uint32_t>(raw_len) : 0U;
-    out_slot.wirelen = frame_len > 0 ? static_cast<uint32_t>(frame_len) : out_slot.caplen;
+    const std::size_t caplen = raw_len > 0 ? static_cast<std::size_t>(raw_len) : 0U;
+    const uint32_t wirelen =
+        frame_len > 0 ? static_cast<uint32_t>(frame_len) : static_cast<uint32_t>(caplen);
 
-    const std::size_t to_copy = std::min<std::size_t>(out_slot.caplen, kMaxSlotBytes);
-    if (to_copy > 0 && raw_packet.getRawData() != nullptr) {
-        std::memcpy(out_slot.bytes.data(), raw_packet.getRawData(), to_copy);
-    }
-    out_slot.copy_len = static_cast<uint16_t>(to_copy);
-    out_slot.truncated =
-        (out_slot.caplen < out_slot.wirelen || out_slot.caplen > kMaxSlotBytes) ? 1 : 0;
-
-    // Non-owning view over Reader-owned RawPacket (avoids a second per-packet heap copy).
-    pcpp::Packet parsed(&raw_packet);
-
-    // Strip all stacked 802.1Q / QinQ VLAN tags so mirrored tagged/untagged sides hash identically.
-    for (auto* layer = parsed.getFirstLayer(); layer != nullptr; layer = layer->getNextLayer()) {
-        if (layer->getProtocol() == pcpp::VLAN) {
-            auto* vlan = dynamic_cast<pcpp::VlanLayer*>(layer);
-            if (vlan != nullptr) {
-                out_slot.has_vlan = 1;
-                out_slot.vlan_id = vlan->getVlanID();
-            }
-        }
-    }
-
-    auto* ipv4 = parsed.getLayerOfType<pcpp::IPv4Layer>();
-    if (ipv4 == nullptr) {
-        return;
-    }
-
-    pcpp::iphdr* ip_hdr = ipv4->getIPv4Header();
-    if (ip_hdr == nullptr || ip_hdr->internetHeaderLength < 5) {
-        out_slot.is_malformed = 1;
-        return;
-    }
-
-    const uint8_t* raw_base = raw_packet.getRawData();
-    const uint8_t* l3_ptr = ipv4->getData();
-    if (raw_base != nullptr && l3_ptr >= raw_base) {
-        const std::size_t offset = static_cast<std::size_t>(l3_ptr - raw_base);
-        out_slot.l3_offset = offset <= 65535U ? static_cast<uint16_t>(offset) : 0U;
-    }
-
-    out_slot.is_ipv4 = 1;
-    out_slot.flow.addr_family = 4;
-    out_slot.flow.src_ip = ntohl(ip_hdr->ipSrc);
-    out_slot.flow.dst_ip = ntohl(ip_hdr->ipDst);
-    out_slot.flow.protocol = ip_hdr->protocol;
-
-    if (ipv4->isFragment()) {
-        out_slot.is_ipv4_fragment = 1;
-    }
-
-    // Only parse L4 ports when packet is not a non-first fragment.
-    const bool is_non_first_frag = (out_slot.is_ipv4_fragment == 1) && !ipv4->isFirstFragment();
-    if (!is_non_first_frag) {
-        if (auto* tcp = parsed.getLayerOfType<pcpp::TcpLayer>(); tcp != nullptr) {
-            pcpp::tcphdr* th = tcp->getTcpHeader();
-            if (th == nullptr || tcp->getHeaderLen() < sizeof(pcpp::tcphdr)) {
-                out_slot.is_malformed = 1;
-                return;
-            }
-            out_slot.l4_proto = static_cast<uint8_t>(L4Protocol::TCP);
-            out_slot.flow.src_port = ntohs(th->portSrc);
-            out_slot.flow.dst_port = ntohs(th->portDst);
-            out_slot.tcp_seq = ntohl(th->sequenceNumber);
-            out_slot.tcp_ack = ntohl(th->ackNumber);
-
-            out_slot.tcp_flags.fin = th->finFlag;
-            out_slot.tcp_flags.syn = th->synFlag;
-            out_slot.tcp_flags.rst = th->rstFlag;
-            out_slot.tcp_flags.psh = th->pshFlag;
-            out_slot.tcp_flags.ack = th->ackFlag;
-            out_slot.tcp_flags.urg = th->urgFlag;
-
-            const std::size_t plen = tcp->getLayerPayloadSize();
-            out_slot.payload_len = plen > 65535U ? 65535U : static_cast<uint16_t>(plen);
-            if (raw_base != nullptr && tcp->getLayerPayload() != nullptr &&
-                tcp->getLayerPayload() >= raw_base) {
-                const std::size_t poff = static_cast<std::size_t>(tcp->getLayerPayload() - raw_base);
-                out_slot.payload_offset = poff <= 65535U ? static_cast<uint16_t>(poff) : 0U;
-            }
-        } else if (auto* udp = parsed.getLayerOfType<pcpp::UdpLayer>(); udp != nullptr) {
-            pcpp::udphdr* uh = udp->getUdpHeader();
-            if (uh == nullptr || udp->getHeaderLen() < sizeof(pcpp::udphdr)) {
-                out_slot.is_malformed = 1;
-                return;
-            }
-            out_slot.l4_proto = static_cast<uint8_t>(L4Protocol::UDP);
-            out_slot.flow.src_port = ntohs(uh->portSrc);
-            out_slot.flow.dst_port = ntohs(uh->portDst);
-            const std::size_t plen = udp->getLayerPayloadSize();
-            out_slot.payload_len = plen > 65535U ? 65535U : static_cast<uint16_t>(plen);
-            if (raw_base != nullptr && udp->getLayerPayload() != nullptr &&
-                udp->getLayerPayload() >= raw_base) {
-                const std::size_t poff = static_cast<std::size_t>(udp->getLayerPayload() - raw_base);
-                out_slot.payload_offset = poff <= 65535U ? static_cast<uint16_t>(poff) : 0U;
-            }
-        } else if (parsed.getLayerOfType<pcpp::IcmpLayer>() != nullptr) {
-            out_slot.l4_proto = static_cast<uint8_t>(L4Protocol::ICMP);
-        }
-    }
-
-    out_slot.sym_hash = symmetric_flow_hash64(out_slot.flow, sip_key);
+    PacketMeta meta{};
+    (void)parse_l2_frame(raw_packet.getRawData(), caplen, wirelen, ts_us, sip_key, meta);
+    populate_packet_slot(meta, raw_packet.getRawData(), caplen, out_slot);
 }
 
 void DpiEngine::worker_loop(WorkerShard& shard) {
@@ -188,6 +83,17 @@ void DpiEngine::worker_loop(WorkerShard& shard) {
             continue;
         }
 
+        // Fix A2 #3: acquire Reader's latest monotonic clock BEFORE checking work_queue.empty().
+        // Because Reader pushes into work_queue (release) BEFORE publishing published_clock_us_ (release),
+        // observing global_ts followed by work_queue.empty() guarantees no older packet is queued
+        // in this shard, preventing false clock regressions even on ARM64 weak memory ordering.
+        const uint64_t global_ts = published_clock_us_.load(std::memory_order_acquire);
+        if (global_ts != kUnsetClock &&
+            shard.work_queue.empty() &&
+            global_ts > shard.flow_table.current_now_us()) {
+            shard.flow_table.advance_clock(global_ts);
+        }
+
         if (shard.stop_requested.load(std::memory_order_acquire)) {
             // Drain any final slot pushed just before stop_requested became visible.
             if (shard.work_queue.try_pop(slot_idx)) {
@@ -198,6 +104,11 @@ void DpiEngine::worker_loop(WorkerShard& shard) {
                     std::this_thread::yield();
                 }
                 continue;
+            }
+            // Final clock sync so any flows due by end-of-trace expire deterministically.
+            const uint64_t final_ts = published_clock_us_.load(std::memory_order_acquire);
+            if (final_ts != kUnsetClock && final_ts > shard.flow_table.current_now_us()) {
+                shard.flow_table.advance_clock(final_ts);
             }
             break;
         }
@@ -210,6 +121,7 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
                               EngineSummary& summary,
                               std::string& error_out) {
     summary = EngineSummary{};
+    published_clock_us_.store(kUnsetClock, std::memory_order_relaxed);
 
     std::unique_ptr<pcpp::IFileReaderDevice> reader(
         pcpp::IFileReaderDevice::getReader(pcap_path));
@@ -232,22 +144,87 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
         shard->thread = std::thread(&DpiEngine::worker_loop, this, std::ref(*shard));
     }
 
+    // Single-threaded reassembler owned exclusively by Reader BEFORE symmetric worker dispatch.
+    FragReassembler reassembler(config_.frag_config, config_.sip_key);
+    ReassembledDatagram reassembled;
+
     pcpp::RawPacket raw_packet;
-    PacketSlot staging_slot;
+    PacketMeta meta{};
+    bool reader_has_ts = false;
+    uint64_t reader_max_ts_us = 0;
+
+    auto publish_clock = [&](uint64_t ts_us) {
+        if (!reader_has_ts || ts_us > reader_max_ts_us) {
+            reader_has_ts = true;
+            reader_max_ts_us = ts_us;
+            published_clock_us_.store(reader_max_ts_us, std::memory_order_release);
+        }
+    };
 
     while (reader->getNextPacket(raw_packet)) {
         summary.total_read_packets++;
-        decode_to_slot(raw_packet, config_.sip_key, staging_slot);
-        if (staging_slot.truncated == 1) {
+        const uint64_t ts_us = raw_packet_timestamp_us(raw_packet);
+
+        const int raw_len = raw_packet.getRawDataLen();
+        const int frame_len = raw_packet.getFrameLength();
+        const std::size_t caplen = raw_len > 0 ? static_cast<std::size_t>(raw_len) : 0U;
+        const uint32_t wirelen =
+            frame_len > 0 ? static_cast<uint32_t>(frame_len) : static_cast<uint32_t>(caplen);
+
+        // Fix A2 #4: zero-heap-alloc offset parse into lightweight PacketMeta (no pcpp::Packet).
+        const bool parsed_ok =
+            parse_l2_frame(raw_packet.getRawData(), caplen, wirelen, ts_us, config_.sip_key, meta);
+
+        if (meta.truncated == 1U) {
             summary.truncated_packets++;
         }
-        if (staging_slot.is_ipv4 == 0 || staging_slot.is_malformed == 1) {
-            summary.non_ipv4_skipped++;
+        if (!parsed_ok || (meta.is_ipv4 == 0U && meta.is_ipv6 == 0U) || meta.is_malformed == 1U) {
+            summary.non_ip_skipped++;
+            publish_clock(ts_us);
             continue;
         }
 
+        const uint8_t* payload_src = raw_packet.getRawData();
+        std::size_t payload_src_len = caplen;
+
+        // Grok W1 §1.2: strip L2 -> reassemble ALL fragments (including tiny first fragments)
+        // BEFORE computing symmetric 5-tuple hash and picking target_worker.
+        if (meta.is_fragment == 1U) {
+            const FragResult fr =
+                reassembler.process_fragment(meta, raw_packet.getRawData(), caplen, reassembled);
+            if (fr != FragResult::Reassembled) {
+                publish_clock(ts_us);
+                continue;
+            }
+            const uint16_t ether_type =
+                reassembled.addr_family == 6U ? kEtherTypeIPv6 : kEtherTypeIPv4;
+            PacketMeta reassembled_meta{};
+            reassembled_meta.timestamp_us = ts_us;
+            reassembled_meta.caplen = static_cast<uint32_t>(reassembled.l3_bytes.size());
+            reassembled_meta.wirelen = static_cast<uint32_t>(reassembled.l3_bytes.size());
+            reassembled_meta.has_vlan = meta.has_vlan;
+            reassembled_meta.vlan_id = meta.vlan_id;
+            reassembled_meta.has_mpls = meta.has_mpls;
+            reassembled_meta.has_pppoe = meta.has_pppoe;
+            reassembled_meta.is_reassembled = 1;
+
+            if (!parse_l3_datagram(reassembled.l3_bytes.data(),
+                                   reassembled.l3_bytes.size(),
+                                   0U,
+                                   ether_type,
+                                   config_.sip_key,
+                                   reassembled_meta)) {
+                summary.non_ip_skipped++;
+                publish_clock(ts_us);
+                continue;
+            }
+            meta = reassembled_meta;
+            payload_src = reassembled.l3_bytes.data();
+            payload_src_len = reassembled.l3_bytes.size();
+        }
+
         const std::size_t target_worker =
-            static_cast<std::size_t>(staging_slot.sym_hash) & worker_mask_;
+            static_cast<std::size_t>(meta.sym_hash) & worker_mask_;
         WorkerShard& shard = *shards_[target_worker];
 
         uint32_t slot_idx = 0;
@@ -255,17 +232,23 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
             // Non-blocking drop when target worker pool is exhausted.
             shard.reader_dropped_packets++;
             summary.total_dropped++;
+            publish_clock(ts_us);
             continue;
         }
 
-        shard.slot_pool[slot_idx] = staging_slot;
+        // Fix A2 #4: write directly into acquired slot_pool[slot_idx] copying only copy_len bytes.
+        populate_packet_slot(meta, payload_src, payload_src_len, shard.slot_pool[slot_idx]);
+
         // Invariant: work_queue usable capacity (2 * pool_size - 1) >= pool_size,
         // and only pool_size unique slot indices exist, so work_queue cannot overflow.
-        // Reader never touches free_queue.try_push(), preserving strict SPSC ownership.
         const bool pushed = shard.work_queue.try_push(slot_idx);
         assert(pushed);
         (void)pushed;
         summary.total_dispatched++;
+
+        // Publish clock AFTER work_queue.try_push(release) so idle workers never advance ahead
+        // of packets already queued for them.
+        publish_clock(ts_us);
     }
 
     // Signal shutdown and wait for ALL workers to drain queues and return every slot.
@@ -281,6 +264,7 @@ bool DpiEngine::run_pcap_file(const std::string& pcap_path,
     // Reader close() strictly happens AFTER all slots are returned and workers joined.
     reader->close();
 
+    summary.reassembly_stats = reassembler.stats();
     summary.workers.reserve(shards_.size());
     for (auto& shard : shards_) {
         uint64_t returned = 0;

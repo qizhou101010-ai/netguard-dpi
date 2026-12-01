@@ -2,14 +2,30 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 
 namespace netguard {
 
 FlowKey FlowKey::canonical() const noexcept {
     FlowKey key = *this;
-    const bool reverse =
-        (key.src_ip > key.dst_ip) ||
-        (key.src_ip == key.dst_ip && key.src_port > key.dst_port);
+    bool reverse = false;
+    if (key.addr_family == 6) {
+        const int cmp = std::memcmp(key.src_ip6.data(), key.dst_ip6.data(), 16);
+        reverse = (cmp > 0) || (cmp == 0 && key.src_port > key.dst_port);
+        if (reverse) {
+            const auto tmp_ip6 = key.src_ip6;
+            key.src_ip6 = key.dst_ip6;
+            key.dst_ip6 = tmp_ip6;
+
+            const uint16_t tmp_port = key.src_port;
+            key.src_port = key.dst_port;
+            key.dst_port = tmp_port;
+        }
+        return key;
+    }
+
+    reverse = (key.src_ip > key.dst_ip) ||
+              (key.src_ip == key.dst_ip && key.src_port > key.dst_port);
     if (reverse) {
         const uint32_t tmp_ip = key.src_ip;
         key.src_ip = key.dst_ip;
@@ -23,16 +39,33 @@ FlowKey FlowKey::canonical() const noexcept {
 }
 
 bool FlowKey::operator==(const FlowKey& other) const noexcept {
-    return src_ip == other.src_ip &&
-           dst_ip == other.dst_ip &&
-           src_port == other.src_port &&
-           dst_port == other.dst_port &&
-           protocol == other.protocol &&
-           addr_family == other.addr_family;
+    if (addr_family != other.addr_family ||
+        protocol != other.protocol ||
+        src_port != other.src_port ||
+        dst_port != other.dst_port) {
+        return false;
+    }
+    if (addr_family == 6) {
+        return src_ip6 == other.src_ip6 && dst_ip6 == other.dst_ip6;
+    }
+    return src_ip == other.src_ip && dst_ip == other.dst_ip;
 }
 
 uint64_t symmetric_flow_hash64(const FlowKey& key, const SipHashKey& seed) noexcept {
     const FlowKey c = key.canonical();
+    if (c.addr_family == 6) {
+        std::array<uint8_t, 38> wire{};
+        wire[0] = c.addr_family;
+        wire[1] = c.protocol;
+        std::memcpy(wire.data() + 2, c.src_ip6.data(), 16);
+        std::memcpy(wire.data() + 18, c.dst_ip6.data(), 16);
+        wire[34] = static_cast<uint8_t>((c.src_port >> 8) & 0xFFU);
+        wire[35] = static_cast<uint8_t>(c.src_port & 0xFFU);
+        wire[36] = static_cast<uint8_t>((c.dst_port >> 8) & 0xFFU);
+        wire[37] = static_cast<uint8_t>(c.dst_port & 0xFFU);
+        return siphash24(wire.data(), wire.size(), seed);
+    }
+
     std::array<uint8_t, 14> wire{};
     wire[0] = c.addr_family;
     wire[1] = c.protocol;
